@@ -118,7 +118,7 @@ def _private_main_menu(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top"),
         ],
         [
-            InlineKeyboardButton("🛒 فروشگهه آیتم", callback_data="pm_shop"),
+            InlineKeyboardButton("🛒 فروشگاه آیتم", callback_data="pm_shop"),
             InlineKeyboardButton("📦 آیتم‌های من", callback_data="pm_inv"),
         ],
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
@@ -505,7 +505,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
         stats = await db.get_player_stats(user.id)
         score = (stats or {}).get("score", 0)
-        text = f"🛒 <b>فروشگهه آیتم</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n💰 امتیاز شما: <b>{score}</b>\n\nروی آیتم کلیک کنید:"
+        text = f"🛒 <b>فروشگاه آیتم</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n💰 امتیاز شما: <b>{score}</b>\n\nروی آیتم کلیک کنید:"
         try: await query.edit_message_text(text=text, parse_mode=PARSE, reply_markup=_shop_keyboard())
         except: pass
         return
@@ -534,7 +534,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             "🎮 عادی: حالت معمولی بازی\n"
             "⚡ بلیتز: 10ثانیه | 3x\n"
             "🕵️ استتار: معما | 2x\n\n"
-            "🛒 آیتم‌ها را از فروشگهه بخرید\n"
+            "🛒 آیتم‌ها را از فروشگاه بخرید\n"
             "و در گروه با /items استفاده کنید."
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
