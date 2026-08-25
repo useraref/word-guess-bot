@@ -252,13 +252,16 @@ class GameEngine:
         dl = diff_label.get(difficulty.value, "")
 
         if is_stealth:
+            nbsp = "\u200c"
+            char_count = len(original.replace(nbsp, ""))
+            blanks = " _ " * char_count
             msg = (
                 f"🎯 سؤال {session.question_number} از {session.total_questions}\n"
                 f"📊 سطح: {de} {dl}\n"
                 f"👁️ حالت: <b>استتار</b>\n\n"
                 f"🎭 توضیح:\n<b>{description}</b>\n\n"
-                f"⏱️ {question.timeout} ثانیه وقت دارید\n\n"
-                f"✏️ کلمه صحیح را بنویسید!"
+                f"📝 {blanks.strip()} ({char_count} حرف)\n\n"
+                f"{_timer_emoji(question.timeout)} {question.timeout} ثانیه"
             )
         else:
             nbsp = "\u200c"
@@ -266,12 +269,9 @@ class GameEngine:
             msg = (
                 f"🎯 سؤال {session.question_number} از {session.total_questions}\n"
                 f"📊 سطح: {de} {dl}\n"
-                f"📝 تعداد حروف: {letter_count}\n\n"
-                f"🔤 حروف به{nbsp}هم{nbsp}ریخته:\n"
-                f"┌─────────────────────────┐\n"
-                f"│   {scrambled}   │\n"
-                f"└─────────────────────────┘\n\n"
-                f"{_timer_emoji(question.timeout)} تمان: {question.timeout} ثانیه"
+                f"📝 {letter_count} حرف\n\n"
+                f"🔤 {scrambled}\n\n"
+                f"{_timer_emoji(question.timeout)} {question.timeout} ثانیه"
             )
 
         if self.on_update:
@@ -440,8 +440,11 @@ class GameEngine:
             return
         question.hint_revealed = True
         word = question.original_word
+        nbsp = "\u200c"
+        char_count = len(word.replace(nbsp, ""))
         if is_stealth:
-            hint = f"💡 <b>راهنما:</b> حرف اول کلمه: <b>{word[0]}</b>"
+            blanks = " _ " * char_count
+            hint = f"💡 <b>راهنما:</b> حرف اول: <b>{word[0]}</b> | {blanks.strip()}"
         else:
             if len(word) <= 2:
                 hint = word

@@ -184,21 +184,13 @@ async def handle_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         and new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
     ):
         bot_name = result.new_chat_member.user.first_name or "بازی حدس کلمه"
-        keyboard = [[InlineKeyboardButton("🎮 شروع بازی", callback_data="start_flow")]]
         welcome_text = (
-            f"🎮 <b>سلام به همه!</b> 👋\n\n"
-            f"من {bot_name} هستم!\n\n"
-            "📌 <b>دستورات من:</b>\n"
-            "  /play – شروع بازی\n"
-            "  /done – پایان بازی\n"
-            "  /items – آیتم‌های شما\n"
-            "  /rank – رتبه شما\n"
-            "  /top – جدول امتیازات\n"
-            "  /help – راهنما\n\n"
-            "🏁 <b>موفق باشید!</b> 🍀"
+            f"🎮 <b>{bot_name}</b> به گروه اضافه شد!\n\n"
+            "📖 برای شروع بازی <b>/play</b> بزنید\n"
+            "📖 برای راهنما <b>/help</b> بزنید"
         )
         try:
-            await chat.send_message(text=welcome_text, parse_mode=PARSE, reply_markup=InlineKeyboardMarkup(keyboard))
+            await chat.send_message(text=welcome_text, parse_mode=PARSE)
         except Exception as e:
             logger.error(f"Failed to send welcome to {chat.id}: {e}")
 
@@ -350,9 +342,9 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "📖 <b>راهنمای بازی</b>\n\n"
         "🎯 <b>حالات بازی:</b>\n"
-        "• 🎮 <b>عادی:</b> حالت معمولی بازی\n"
-        "• ⚡ <b>بلیتز:</b> 10 ثانیه زمان | 3x امتیاز\n"
-        "• 🕵️ <b>استتار:</b> توصیف به‌جای حروف | 2x امتیاز\n\n"
+        "• 🎮 <b>عادی:</b> حروف به‌هم‌ریخته\n"
+        "• ⚡ <b>بلیتز:</b> 10 ثانیه | 3x امتیاز\n"
+        "• 🕵️ <b>استتار:</b> معما با حرف اول و جای‌خالی | 2x امتیاز\n\n"
         "👤 <b>دستورات گروه:</b>\n"
         "  /play – شروع بازی\n"
         "  /done – پایان بازی\n"
