@@ -1,0 +1,31 @@
+name: Word Guess Bot
+
+on:
+  schedule:
+    # هر ۵ ساعت ری‌استارت شود
+    - cron: '0 */5 * * *'
+  
+  workflow_dispatch:
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 295  # حدود ۵ ساعت
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          DB_PATH: /tmp/game.db
+        run: python main.py

@@ -1,0 +1,8 @@
+__pycache__
+*.pyc
+.env
+game.db
+.git
+.gitignore
+*.md
+*.svg

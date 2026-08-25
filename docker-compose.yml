@@ -1,0 +1,24 @@
+version: '3.8'
+
+services:
+  bot:
+    build: .
+    container_name: word-guess-bot
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+      - ADMIN_IDS=${ADMIN_IDS:-}
+      - PLAYERS_PER_GAME=${PLAYERS_PER_GAME:-5}
+      - ROUND_TIMEOUT_SECONDS=${ROUND_TIMEOUT_SECONDS:-30}
+      - ROUNDS_PER_GAME=${ROUNDS_PER_GAME:-5}
+    volumes:
+      - bot-data:/data
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bot-data:
+    driver: local
