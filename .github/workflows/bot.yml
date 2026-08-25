@@ -2,15 +2,15 @@ name: Word Guess Bot
 
 on:
   schedule:
-    # هر ۵ ساعت ری‌استارت شود
-    - cron: '0 */5 * * *'
+    # هر ۶ ساعت ری‌استارت شود
+    - cron: '0 */6 * * *'
   
   workflow_dispatch:
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 295  # حدود ۵ ساعت
+    timeout-minutes: 350
     
     steps:
       - name: Checkout code
@@ -29,3 +29,4 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DB_PATH: /tmp/game.db
         run: python main.py
+        timeout-minutes: 345

@@ -94,7 +94,7 @@ def _is_starter(chat_id: int, user_id: int) -> bool:
 
 
 PRIVATE_MSG = (
-    "🎮 <b>این بازی فقط در گروه کار میکند!</b>\n\n"
+    "🎮 <b>این بازی فقط در گروه کار می‌کند!</b>\n\n"
     "من را به یک گروه اضافه کنید و دستور <code>/play</code> را بزنید."
 )
 
@@ -352,7 +352,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "🎯 <b>حالات بازی:</b>\n"
         "• 🎮 <b>عادی:</b> حالت معمولی بازی\n"
         "• ⚡ <b>بلیتز:</b> 10 ثانیه زمان | 3x امتیاز\n"
-        "• 🕵️ <b>استتار:</b> توصیف بجای حروف | 2x امتیاز\n\n"
+        "• 🕵️ <b>استتار:</b> توصیف به‌جای حروف | 2x امتیاز\n\n"
         "👤 <b>دستورات گروه:</b>\n"
         "  /play – شروع بازی\n"
         "  /done – پایان بازی\n"
@@ -761,7 +761,7 @@ async def _use_item_in_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE, ite
 
 async def cmd_grouptop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_group(update):
-        await update.message.reply_text("⚠️ این دستور فقط در گروه کار میکند.")
+        await update.message.reply_text("⚠️ این دستور فقط در گروه کار می‌کند.")
         return
     chat_id = update.effective_chat.id
     leaderboard = await db.get_group_leaderboard(chat_id, 10)

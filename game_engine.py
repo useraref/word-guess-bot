@@ -189,7 +189,7 @@ class GameEngine:
             f"{diff_text}"
             f"📝 تعداد سؤالات: <b>{session.total_questions}</b>\n"
             f"⏱️ زمان هر سؤال: <b>{timeout} ثانیه</b>\n\n"
-            "💡 اولین نفر که درست جواب بدهد، امتیاز میگیرد!\n\n"
+            "💡 اولین نفر که درست جواب بدهد، امتیاز می‌گیرد!\n\n"
             "🏆 امتیازات:\n"
             f"  ✅ پاسخ درست: <b>{CORRECT_POINTS}</b>\n"
             f"  ⚡ سرعت: حداکثر <b>{SPEED_BONUS_MAX}</b>\n"
