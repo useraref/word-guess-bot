@@ -444,7 +444,7 @@ class GameEngine:
         char_count = len(word.replace(nbsp, ""))
         if is_stealth:
             blanks = " _ " * char_count
-            hint = f"💡 <b>راهنما:</b> حرف اول: <b>{word[0]}</b> | {blanks.strip()}"
+            hint = f"💡 <b>راهنما:</b> حرف اول: <b>{word[0]}</b>  {blanks.strip()}"
         else:
             if len(word) <= 2:
                 hint = word
