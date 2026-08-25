@@ -44,7 +44,7 @@ def _rank_progress_bar(score: int) -> str:
             break
         prev_threshold = threshold
     if not next_rank:
-        return "▰▰▰▰▰▰▰▰▰▰ 100% به تنظر رسید!" 
+        return "▰▰▰▰▰▰▰▰▰▰ ۱۰۰٪ به نظر رسید!" 
     range_size = next_rank[0] - prev_threshold
     progress = score - prev_threshold
     pct = min(100, int(progress / range_size * 100)) if range_size > 0 else 0
@@ -293,33 +293,25 @@ async def cmd_rank(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     games_played = stats.get("games_played", 0)
     correct_answers = stats.get("correct_answers", 0)
     total_q = stats.get("total_questions_answered", 0)
-    streak = stats.get("streak", 0)
     best_streak = stats.get("best_streak", 0)
     rank_title = "برنزی 🥉"
     for threshold, (title, _) in sorted(config.RANK_TITLES.items()):
         if score >= threshold:
             rank_title = title
-    global_rank = await db.get_player_rank(user.id)
+    try:
+        global_rank = await db.get_player_rank(user.id)
+    except Exception:
+        global_rank = "?"
     accuracy = (correct_answers / total_q * 100) if total_q > 0 else 0
-    next_rank = None
-    for threshold, (title, _) in sorted(config.RANK_TITLES.items()):
-        if score < threshold:
-            next_rank = (threshold, title)
-            break
-    progress = ""
-    if next_rank:
-        needed = next_rank[0] - score
-        progress = f"\n📈 تا رتبه <b>{next_rank[1]}</b>: {needed} امتیاز دیگر"
     text = (
-        "📊 <b>پروفایل بازیکن</b>\n\n"
+        f"📊 <b>پروفایل شما</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"👤 {_display_name(user)}\n"
-        f"🏷️ رتبه: <b>{rank_title}</b>\n"
-        f"🏆 جهانی: <b>#{global_rank}</b>\n\n"
+        f"🏷️ رتبه: <b>{rank_title}</b> | 🏆 جهانی: <b>#{global_rank}</b>\n\n"
         f"⭐ امتیاز: <b>{score}</b>\n"
         f"🎮 بازی‌ها: <b>{games_played}</b>\n"
-        f"✅ پاسخ‌های درست: <b>{correct_answers}</b> ({accuracy:.0f}%)\n"
-        f"🔥 برد پیاپی: <b>{streak}</b> | 💎 بهترین: <b>{best_streak}</b>"
-        f"{progress}"
+        f"✅ پاسخ درست: <b>{correct_answers}</b> / <b>{total_q}</b> ({accuracy:.0f}%)\n"
+        f"🔥 بهترین برد پیاپی: <b>{best_streak}</b>\n\n"
+        f"📈 {_rank_progress_bar(score)}"
     )
     await update.message.reply_text(text, parse_mode=PARSE)
 
@@ -460,14 +452,20 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             total_q = stats.get('total_questions_answered', 0)
             accuracy = (correct / total_q * 100) if total_q > 0 else 0
             best = stats.get('best_streak', 0)
-            rank = await db.get_player_rank(user.id)
+            games = stats.get('games_played', 0)
+            try:
+                rank = await db.get_player_rank(user.id)
+            except Exception:
+                rank = "?"
             text = (
                 f"📊 <b>پروفایل شما</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"👤 {_display_name(user)}\n"
                 f"🏷️ رتبه: <b>{rank_title}</b> | 🏆 جهانی: <b>#{rank}</b>\n\n"
                 f"⭐ امتیاز: <b>{score_val}</b>\n"
-                f"✅ پاسخ درست: <b>{correct}</b> ({accuracy:.0f}%)\n"
-                f"🔥 بهترین برد پیاپی: <b>{best}</b>\n\n📈 {_rank_progress_bar(score_val)}"
+                f"🎮 بازی‌ها: <b>{games}</b>\n"
+                f"✅ پاسخ درست: <b>{correct}</b> / <b>{total_q}</b> ({accuracy:.0f}%)\n"
+                f"🔥 بهترین برد پیاپی: <b>{best}</b>\n\n"
+                f"📈 {_rank_progress_bar(score_val)}"
             )
         else:
             text = "📊 هنوز بازی نکرده‌اید!"
@@ -691,12 +689,17 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         chat_id, user.id, user.username or "", _display_name(user), text,
     )
 
+    # Count every answer attempt for accuracy
+    try:
+        await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
+        await db.increment_stat(user.id, "total_questions_answered")
+    except Exception as e:
+        logger.error(f"Failed to increment attempts: {e}")
+
     if is_correct:
         try:
-            await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
             await db.add_score(user.id, points)
             await db.increment_stat(user.id, "correct_answers")
-            await db.increment_stat(user.id, "total_questions_answered")
             player = session.players.get(user.id)
             if player:
                 stats = await db.get_player_stats(user.id)
@@ -706,6 +709,14 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
             logger.info(f"Stats updated: user={user.id}, points={points}")
         except Exception as e:
             logger.error(f"Failed to update stats: {e}")
+    else:
+        # Wrong answer: reset streak in DB
+        try:
+            player = session.players.get(user.id)
+            if player and player.streak == 0 and not player.active_effects.get("shield"):
+                await db.reset_streak(user.id)
+        except Exception as e:
+            logger.error(f"Failed to reset streak: {e}")
 
 
 async def _use_item_in_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE, item_id: str) -> None:

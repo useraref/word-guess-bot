@@ -357,8 +357,12 @@ async def log_game_result(game_id: int, user_id: int, score: int, position: int)
 
 async def get_player_rank(user_id: int) -> int:
     db = await _get_db()
+    # Ensure player exists
+    exists = await db.execute_fetchall("SELECT user_id FROM players WHERE user_id = ?", (user_id,))
+    if not exists:
+        return 1
     row = await db.execute_fetchall(
-        "SELECT COUNT(*) + 1 FROM players WHERE score > (SELECT score FROM players WHERE user_id = ?)",
+        "SELECT COUNT(*) + 1 FROM players WHERE score > (SELECT COALESCE(score, 0) FROM players WHERE user_id = ?)",
         (user_id,),
     )
     return row[0][0] if row else 1
