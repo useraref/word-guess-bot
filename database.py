@@ -6,7 +6,6 @@ Tables:
   games        – one row per completed game
   game_log     – per-player per-game detail (score, answers)
   group_scores – per-group per-player scores
-  inventory    – player items
 """
 
 from __future__ import annotations
@@ -62,12 +61,6 @@ CREATE TABLE IF NOT EXISTS group_scores (
     FOREIGN KEY (user_id) REFERENCES players(user_id)
 );
 
-CREATE TABLE IF NOT EXISTS inventory (
-    user_id    INTEGER NOT NULL,
-    item_id    TEXT NOT NULL,
-    quantity   INTEGER DEFAULT 1,
-    PRIMARY KEY (user_id, item_id)
-);
 """
 
 # Persistent connection
@@ -276,53 +269,6 @@ async def get_group_player_rank(chat_id: int, user_id: int) -> int:
         (chat_id, chat_id, user_id),
     )
     return row[0][0] if row else 1
-
-
-# ── Inventory ─────────────────────────────────────────────
-
-async def buy_item(user_id: int, item_id: str, price: int) -> bool:
-    db = await _get_db()
-    # Check score
-    row = await db.execute_fetchall("SELECT score FROM players WHERE user_id = ?", (user_id,))
-    if not row or row[0][0] < price:
-        return False
-    # Deduct score
-    await db.execute("UPDATE players SET score = score - ? WHERE user_id = ?", (price, user_id))
-    # Add to inventory
-    await db.execute(
-        """INSERT INTO inventory (user_id, item_id, quantity)
-           VALUES (?, ?, 1)
-           ON CONFLICT(user_id, item_id) DO UPDATE SET
-             quantity = inventory.quantity + 1""",
-        (user_id, item_id),
-    )
-    await db.commit()
-    return True
-
-
-async def get_inventory(user_id: int) -> dict[str, int]:
-    db = await _get_db()
-    rows = await db.execute_fetchall(
-        "SELECT item_id, quantity FROM inventory WHERE user_id = ? AND quantity > 0",
-        (user_id,),
-    )
-    return {r[0]: r[1] for r in rows}
-
-
-async def use_item(user_id: int, item_id: str) -> bool:
-    db = await _get_db()
-    row = await db.execute_fetchall(
-        "SELECT quantity FROM inventory WHERE user_id = ? AND item_id = ? AND quantity > 0",
-        (user_id, item_id),
-    )
-    if not row or row[0][0] <= 0:
-        return False
-    await db.execute(
-        "UPDATE inventory SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ?",
-        (user_id, item_id),
-    )
-    await db.commit()
-    return True
 
 
 # ── Game helpers ──────────────────────────────────────────

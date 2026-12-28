@@ -17,6 +17,7 @@ import config
 import database as db
 from bot import setup_handlers
 from game_engine import engine
+from partner_mode import partner
 
 # ── Logging ───────────────────────────────────────────────
 
@@ -51,6 +52,24 @@ async def post_init(app: Application) -> None:
 
     engine.on_update = send_to_chat
 
+    async def send_markup(chat_id: int, text: str, keyboard):
+        try:
+            msg = await app.bot.send_message(
+                chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
+            )
+            return msg.message_id
+        except Exception as e:
+            logger.error(f"Failed to send keyboard message to {chat_id}: {e}")
+            return None
+
+    async def send_dm(user_id: int, text: str) -> bool:
+        try:
+            await app.bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send private message to {user_id}: {e}")
+            return False
+
     async def on_game_end(chat_id: int, player_ids: list[int]) -> None:
         await db.increment_games_played_bulk(player_ids)
         await db.increment_group_games_played(chat_id, player_ids)
@@ -64,17 +83,24 @@ async def post_init(app: Application) -> None:
                 for i, p in enumerate(group_lb):
                     medal = medals[i] if i < len(medals) else f"{i+1}."
                     name = p.get("first_name") or "بی‌نام"
+                    name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                     text += f"{medal} <b>{name}</b>: {p.get('score', 0)} امتیاز\n"
                 await send_to_chat(chat_id, text)
 
     engine.on_game_end = on_game_end
+
+    # Partner (شریک) mode wiring
+    partner.on_update = send_to_chat
+    partner.on_kb = send_markup
+    partner.on_dm = send_dm
+    partner.on_score = db.add_score
+    partner.on_game_end = on_game_end
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
         group_commands = [
             BotCommand("play", "شروع بازی"),
             BotCommand("done", "پایان بازی"),
-            BotCommand("items", "آیتم‌های شما"),
             BotCommand("rank", "رتبه شما"),
             BotCommand("top", "جدول امتیازات"),
             BotCommand("grouptop", "جدول امتیازات گروه"),
@@ -107,10 +133,15 @@ def main() -> None:
     builder = Application.builder().token(config.BOT_TOKEN)
 
     if config.PROXY_URL:
-        logger.info(f"Using proxy")
-        proxy = {"https": config.PROXY_URL, "http": config.PROXY_URL}
-        request = HTTPXRequest(proxy=proxy)
-        builder = builder.request(request)
+        try:
+            config.validate_proxy_url(config.PROXY_URL)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            sys.exit(1)
+        logger.info("Using proxy")
+        request = HTTPXRequest(proxy=config.PROXY_URL)
+        polling_request = HTTPXRequest(proxy=config.PROXY_URL)
+        builder = builder.request(request).get_updates_request(polling_request)
 
     app = (
         builder
@@ -123,7 +154,7 @@ def main() -> None:
 
     logger.info("Starting bot polling...")
     app.run_polling(
-        drop_pending_updates=True,
+        drop_pending_updates=False,
         allowed_updates=[
             "message",
             "callback_query",

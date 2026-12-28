@@ -50,6 +50,13 @@ def _escape_html(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _round_progress(current: int, total: int) -> str:
+    if total <= 0:
+        return ""
+    filled = max(0, min(10, round(current / total * 10)))
+    return "●" * filled + "○" * (10 - filled)
+
+
 class GamePhase(str, Enum):
     IDLE = "idle"
     PLAYING = "playing"
@@ -72,7 +79,6 @@ class Player:
     best_streak: int = 0
     questions_correct: int = 0
     last_answer_time: float = 0.0
-    active_effects: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -89,6 +95,7 @@ class Question:
     is_stealth: bool = False
     description: str = ""
     timeout: int = QUESTION_TIMEOUT_SECONDS
+    attempts: set = field(default_factory=set)
 
 
 @dataclass
@@ -102,6 +109,7 @@ class GameSession:
     question_number: int = 0
     total_questions: int = TOTAL_QUESTIONS
     questions: list = field(default_factory=list)
+    used_words: set = field(default_factory=set)
     created_at: float = 0.0
     last_activity: float = 0.0
     question_task: Optional[asyncio.Task] = None
@@ -123,7 +131,11 @@ class GameEngine:
         session.last_activity = time.time()
 
     def _get_timeout(self, session):
-        return BLITZ_TIMEOUT_SECONDS if session.mode == GameMode.BLITZ else QUESTION_TIMEOUT_SECONDS
+        if session.mode == GameMode.BLITZ:
+            return BLITZ_TIMEOUT_SECONDS
+        if session.mode == GameMode.STEALTH:
+            return STEALTH_TIMEOUT_SECONDS
+        return QUESTION_TIMEOUT_SECONDS
 
     def _get_hint_delay(self, session):
         if session.mode == GameMode.BLITZ:
@@ -159,6 +171,7 @@ class GameEngine:
         session.question_number = 0
         session.players.clear()
         session.questions.clear()
+        session.used_words.clear()
         session.current_question = None
         session.created_at = time.time()
         session.last_activity = time.time()
@@ -219,10 +232,15 @@ class GameEngine:
         timeout = self._get_timeout(session)
 
         if is_stealth:
-            original, description, difficulty = get_stealth_word(session.difficulty)
+            original, description, difficulty = get_stealth_word(
+                session.difficulty, exclude=session.used_words
+            )
             scrambled = ""
         else:
-            original, scrambled, difficulty = get_word(session.difficulty)
+            original, scrambled, difficulty = get_word(
+                session.difficulty, exclude=session.used_words
+            )
+        session.used_words.add(original)
 
         question = Question(
             question_number=session.question_number,
@@ -235,14 +253,6 @@ class GameEngine:
             description=description if is_stealth else "",
         )
 
-        for p in session.players.values():
-            if p.active_effects.get("extra_time"):
-                question.timeout += 10
-                p.active_effects.pop("extra_time", None)
-            if p.active_effects.get("bomb_others"):
-                question.timeout = max(5, question.timeout - 5)
-                p.active_effects.pop("bomb_others", None)
-
         session.current_question = question
         self._touch_activity(session)
 
@@ -250,14 +260,19 @@ class GameEngine:
         diff_label = {"easy": "آسان", "medium": "متوسط", "hard": "سخت"}
         de = diff_emoji.get(difficulty.value, "⚪")
         dl = diff_label.get(difficulty.value, "")
+        progress = _round_progress(session.question_number, session.total_questions)
+        header = (
+            f"🎯 <b>سؤال {session.question_number} از {session.total_questions}</b>\n"
+            f"{progress}\n"
+            f"{de} {dl}\n\n"
+        )
 
         if is_stealth:
             nbsp = "\u200c"
             char_count = len(original.replace(nbsp, ""))
             blanks = " _ " * char_count
             msg = (
-                f"🎯 سؤال {session.question_number} از {session.total_questions}\n"
-                f"📊 سطح: {de} {dl}\n"
+                f"{header}"
                 f"👁️ حالت: <b>استتار</b>\n\n"
                 f"🎭 توضیح:\n<b>{description}</b>\n\n"
                 f"📝 {blanks.strip()} ({char_count} حرف)\n\n"
@@ -267,8 +282,7 @@ class GameEngine:
             nbsp = "\u200c"
             letter_count = len(original.replace(nbsp, ""))
             msg = (
-                f"🎯 سؤال {session.question_number} از {session.total_questions}\n"
-                f"📊 سطح: {de} {dl}\n"
+                f"{header}"
                 f"📝 {letter_count} حرف\n\n"
                 f"🔤 {scrambled}\n\n"
                 f"{_timer_emoji(question.timeout)} {question.timeout} ثانیه"
@@ -277,9 +291,9 @@ class GameEngine:
         if self.on_update:
             await self.on_update(chat_id, msg)
 
-        if session.question_task and not session.question_task.done():
+        if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
             session.question_task.cancel()
-        if session.hint_task and not session.hint_task.done():
+        if session.hint_task and session.hint_task is not asyncio.current_task() and not session.hint_task.done():
             session.hint_task.cancel()
 
         if question.timeout > 0:
@@ -324,16 +338,11 @@ class GameEngine:
         if player.streak > player.best_streak:
             player.best_streak = player.streak
 
-        if player.active_effects.get("double_points"):
-            base_points *= 2
-            player.active_effects.pop("double_points", None)
-
         total_points = base_points + speed_bonus + streak_bonus
         player.total_score += total_points
         player.questions_correct += 1
         player.last_answer_time = now
         question.points_awarded = total_points
-        player.active_effects.clear()
 
         speed_pct = max(0, int(100 * (1 - elapsed / timeout))) if timeout > 0 else 50
         speed_icon = "⚡" if speed_pct > 70 else ("⏱️" if speed_pct > 40 else "😮")
@@ -347,9 +356,9 @@ class GameEngine:
             f"🔑 کلمه: <b>{question.original_word}</b>"
         )
 
-        if session.question_task and not session.question_task.done():
+        if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
             session.question_task.cancel()
-        if session.hint_task and not session.hint_task.done():
+        if session.hint_task and session.hint_task is not asyncio.current_task() and not session.hint_task.done():
             session.hint_task.cancel()
         if session.inactivity_task and not session.inactivity_task.done():
             session.inactivity_task.cancel()
@@ -359,8 +368,12 @@ class GameEngine:
         if self.on_update:
             await self.on_update(chat_id, msg)
 
-        await asyncio.sleep(QUESTION_DELAY_SECONDS)
-        await self.next_question(chat_id)
+        async def advance_after_delay():
+            await asyncio.sleep(QUESTION_DELAY_SECONDS)
+            if self.sessions.get(chat_id) is session and session.current_question is question:
+                await self.next_question(chat_id)
+
+        session.question_task = asyncio.create_task(advance_after_delay())
         return True, msg, total_points
 
     async def end_game(self, chat_id):
@@ -370,7 +383,7 @@ class GameEngine:
         session.phase = GamePhase.FINISHED
 
         for task in [session.question_task, session.hint_task, session.inactivity_task]:
-            if task and not task.done():
+            if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
 
         sorted_players = sorted(session.players.values(), key=lambda p: p.total_score, reverse=True)
@@ -384,6 +397,17 @@ class GameEngine:
             await self.on_update(chat_id, game_results)
         if self.on_game_end:
             await self.on_game_end(chat_id, list(session.players.keys()))
+        asyncio.create_task(self._cleanup_session(chat_id))
+
+    async def _cleanup_session(self, chat_id: int) -> None:
+        """Drop finished sessions so `sessions` does not grow forever."""
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            return
+        session = self.sessions.get(chat_id)
+        if session and session.phase == GamePhase.FINISHED:
+            self.sessions.pop(chat_id, None)
 
     async def _inactivity_timeout(self, chat_id):
         try:
@@ -465,7 +489,7 @@ class GameEngine:
         if not session or session.phase != GamePhase.PLAYING:
             return False, "⚠️ بازی فعالی وجود ندارد."
         for task in [session.question_task, session.hint_task, session.inactivity_task]:
-            if task and not task.done():
+            if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
         session.phase = GamePhase.FINISHED
         if self.on_update:
