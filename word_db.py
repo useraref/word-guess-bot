@@ -1,6 +1,8 @@
 """Persian word selection, clues and answer normalization."""
 
 import random
+import unicodedata
+from functools import lru_cache
 from enum import Enum
 
 from word_content import CONTENT, BY_WORD
@@ -16,13 +18,57 @@ _ARABIC_MAP = str.maketrans({"ي": "ی", "ك": "ک", "ۀ": "ه", "ة": "ه"})
 
 
 def normalise_word(text: str) -> str:
-    text = text.strip().translate(_ARABIC_MAP)
-    return "".join(ch for ch in text if not ch.isspace() and ch not in "\u200c\u200f"
+    text = unicodedata.normalize("NFKC", text).strip().translate(_ARABIC_MAP)
+    return "".join(ch for ch in text if not ch.isspace() and ch not in "\u200c\u200d\u200e\u200f\ufeff"
                    and not ("\u064b" <= ch <= "\u0652"))
 
 
+ALIASES = {
+    "اسم": ("نام",),
+    "سکوت": ("خاموشی",),
+    "چاله": ("گودال",),
+    "پژواک": ("اکو", "انعکاس صدا"),
+    "دماسنج": ("ترمومتر",),
+    "چرتکه": ("چرتکه حساب",),
+    "اثر انگشت": ("جای انگشت",),
+    "زیردریایی": ("زیر دریایی",),
+    "آبکش": ("صافی برنج",),
+    "بادبادک": ("بادبادک کاغذی",),
+    "سایه‌بان": ("سایبان",),
+    "شانه": ("شانه مو",),
+}
+_EDGE_PUNCT = " \t\r\n.!?؟،,؛:؛«»\"'()[]"
+
+
+def _trim_guess(text: str) -> str:
+    text = text.strip()
+    while text and (text[0] in _EDGE_PUNCT or unicodedata.category(text[0])[0] in "PS"):
+        text = text[1:].lstrip()
+    while text and (text[-1] in _EDGE_PUNCT or unicodedata.category(text[-1])[0] in "PS"):
+        text = text[:-1].rstrip()
+    return text
+
+
+@lru_cache(maxsize=256)
+def _accepted(original: str) -> frozenset[str]:
+    return frozenset(normalise_word(word) for word in (original, *ALIASES.get(original, ())))
+
+
 def verify_guess(guess: str, original: str) -> bool:
-    return normalise_word(guess) == normalise_word(original)
+    if len(guess) > 120:
+        return False
+    candidate = _trim_guess(guess)
+    for prefix in ("جوابش", "پاسخش", "جواب", "پاسخ", "فکر کنم", "به نظرم"):
+        if candidate.startswith(prefix):
+            rest = candidate[len(prefix):]
+            if rest and (rest[0].isspace() or rest[0] in ":،"):
+                candidate = _trim_guess(rest)
+                break
+    for suffix in (" است", " هست", "‌ست"):
+        if candidate.endswith(suffix):
+            candidate = _trim_guess(candidate[:-len(suffix)])
+            break
+    return bool(candidate) and normalise_word(candidate) in _accepted(original)
 
 
 def scramble(word: str, *, rng: random.Random | None = None) -> str:

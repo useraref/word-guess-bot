@@ -12,7 +12,7 @@ import sys
 
 from telegram.ext import Application
 from telegram.request import HTTPXRequest
-from game_ui import send_rich_card
+from game_ui import send_rich_card, status_html
 
 import config
 import database as db
@@ -40,6 +40,9 @@ async def post_init(app: Application) -> None:
 
     async def send_to_chat(chat_id: int, text: str):
         try:
+            message_id = await send_rich_card(app.bot, chat_id, status_html(text))
+            if message_id is not None:
+                return message_id
             msg = await app.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
             return msg.message_id
         except Exception as e:
@@ -63,6 +66,9 @@ async def post_init(app: Application) -> None:
 
     async def send_markup(chat_id: int, text: str, keyboard):
         try:
+            message_id = await send_rich_card(app.bot, chat_id, status_html(text), keyboard)
+            if message_id is not None:
+                return message_id
             msg = await app.bot.send_message(
                 chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
             )
@@ -73,6 +79,8 @@ async def post_init(app: Application) -> None:
 
     async def send_dm(user_id: int, text: str) -> bool:
         try:
+            if await send_rich_card(app.bot, user_id, status_html(text)) is not None:
+                return True
             await app.bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
             return True
         except Exception as e:
@@ -102,7 +110,12 @@ async def post_init(app: Application) -> None:
     partner.on_update = send_to_chat
     partner.on_kb = send_markup
     partner.on_dm = send_dm
-    partner.on_score = db.add_score
+    async def save_partner_score(chat_id: int, user_id: int, points: int) -> None:
+        await db.get_or_create_player(user_id)
+        await db.add_score(user_id, points)
+        await db.update_group_score(chat_id, user_id, points)
+
+    partner.on_score = save_partner_score
     partner.on_game_end = on_game_end
 
     try:

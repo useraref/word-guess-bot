@@ -370,10 +370,9 @@ class GameEngine:
             session.inactivity_task = asyncio.create_task(self._inactivity_timeout(chat_id))
 
         session.questions.append(question)
-        if self.on_update:
-            await self.on_update(chat_id, msg)
-
         async def advance_after_delay():
+            if self.on_update:
+                await self.on_update(chat_id, msg)
             await asyncio.sleep(QUESTION_DELAY_SECONDS)
             if self.sessions.get(chat_id) is session and session.current_question is question:
                 await self.next_question(chat_id)

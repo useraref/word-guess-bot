@@ -25,7 +25,7 @@ from telegram.ext import (
 from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
-from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card
+from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html
 import database as db
 from game_engine import engine, GamePhase
 from partner_mode import partner
@@ -371,6 +371,15 @@ async def _handle_partner_callback(query, data: str) -> bool:
 
 # ── Callback Handler ──────────────────────────────────────
 
+async def _edit_status(query, text, keyboard) -> None:
+    if query.message and await edit_rich_card(
+        query.get_bot(), query.message.chat.id, query.message.message_id,
+        status_html(text), keyboard,
+    ):
+        return
+    await query.edit_message_text(text=text, parse_mode=PARSE, reply_markup=keyboard)
+
+
 async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data
@@ -534,7 +543,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         else:
             text = "📊 هنوز بازی نکرده‌اید!"
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
-        try: await query.edit_message_text(text=text, parse_mode=PARSE, reply_markup=kb)
+        try: await _edit_status(query, text, kb)
         except Exception: pass
         return
 
@@ -549,7 +558,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         if not leaderboard:
             text += "هنوز کسی نیست!"
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
-        try: await query.edit_message_text(text=text, parse_mode=PARSE, reply_markup=kb)
+        try: await _edit_status(query, text, kb)
         except Exception: pass
         return
 
@@ -564,11 +573,16 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             "برای شروع، ربات را به گروه اضافه کنید و /play بزنید."
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
-        try: await query.edit_message_text(text=text, parse_mode=PARSE, reply_markup=kb)
+        try: await _edit_status(query, text, kb)
         except Exception: pass
         return
 
     if data == "pm_back":
+        if query.message and await edit_rich_card(
+            query.get_bot(), query.message.chat.id, query.message.message_id,
+            welcome_html(_display_name(user)), _private_main_menu(),
+        ):
+            return
         try:
             await query.edit_message_text(
                 text=_private_main_menu_text(user), parse_mode=PARSE, reply_markup=_private_main_menu()

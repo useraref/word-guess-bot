@@ -21,7 +21,7 @@ from enum import Enum
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from word_db import get_category_round
+from word_db import get_category_round, normalise_word
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ def esc(text: str) -> str:
 class PPhase(str, Enum):
     IDLE = "idle"
     JOIN = "join"
+    STARTING = "starting"
     CLUE = "clue"
     VOTE = "vote"
     END = "end"
@@ -57,6 +58,7 @@ class PPlayer:
     user_id: int
     name: str
     is_pair: bool = False
+    word: str = ""
     clues: list = field(default_factory=list)  # list[list[str]] per round
     received: int = 0
     points: int = 0
@@ -76,6 +78,7 @@ class PGame:
     turn_index: int = 0
     current_turn: int | None = None
     votes: dict = field(default_factory=dict)  # voter -> [uid, uid]
+    submitted_votes: set = field(default_factory=set)
     vote_msg_id: int | None = None
     tasks: list = field(default_factory=list)
 
@@ -95,7 +98,7 @@ class PartnerManager:
         self.on_kb = None          # async (chat_id, text, keyboard) -> message_id
         self.on_edit = None        # async (chat_id, message_id, text, keyboard)
         self.on_dm = None          # async (user_id, text) -> bool
-        self.on_score = None       # async (user_id, points)
+        self.on_score = None       # async (chat_id, user_id, points)
         self.on_game_end = None    # async (chat_id, player_ids)
 
     # ── helpers ───────────────────────────────────────────
@@ -105,7 +108,7 @@ class PartnerManager:
 
     def is_active(self, chat_id: int) -> bool:
         game = self.games.get(chat_id)
-        return game is not None and game.phase in (PPhase.JOIN, PPhase.CLUE, PPhase.VOTE)
+        return game is not None and game.phase in (PPhase.JOIN, PPhase.STARTING, PPhase.CLUE, PPhase.VOTE)
 
     async def _say(self, chat_id: int, text: str) -> None:
         if self.on_update:
@@ -137,8 +140,8 @@ class PartnerManager:
             "⏳ دکمهٔ شرکت را بزنید:"
         )
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🙋 شرکت می‌کنم", callback_data="pr_join")],
-            [InlineKeyboardButton("▶️ شروع بازی", callback_data="pr_start")],
+            [InlineKeyboardButton("🙋 شرکت می‌کنم", callback_data="pr_join", style="primary")],
+            [InlineKeyboardButton("▶️ شروع بازی", callback_data="pr_start", style="success")],
         ])
         await self._say_kb(chat_id, text, keyboard)
 
@@ -189,8 +192,11 @@ class PartnerManager:
         if len(game.players) < MIN_PLAYERS:
             return False, f"حداقل {MIN_PLAYERS} بازیکن لازم است."
 
+        game.phase = PPhase.STARTING
         game.cancel_tasks()
         ok = await self._assign_words(game)
+        if self.games.get(chat_id) is not game or game.phase != PPhase.STARTING:
+            return False, "بازی متوقف شده است."
         if not ok:
             self._drop(chat_id)
             return False, "ارسال پیام خصوصی ممکن نشد. بازی لغو شد."
@@ -221,12 +227,16 @@ class PartnerManager:
             game.secret = words[0]
             others = [w for w in words[1:]]
             random.shuffle(others)
-            failed = []
+            assignments = []
             for i, player in enumerate(players):
                 player.is_pair = player.user_id in game.pair_ids
                 word = words[0] if player.is_pair else others.pop()
-                if not await self._dm_word(player.user_id, word, category):
-                    failed.append(player.user_id)
+                player.word = word
+                assignments.append((player.user_id, word))
+            delivered = await asyncio.gather(
+                *(self._dm_word(uid, word, category) for uid, word in assignments)
+            )
+            failed = [uid for (uid, _), ok in zip(assignments, delivered) if not ok]
             if not failed:
                 return True
             for uid in failed:
@@ -316,6 +326,7 @@ class PartnerManager:
             return
         if game.phase != PPhase.CLUE or game.current_turn != uid:
             return
+        game.current_turn = None
         player = game.players.get(uid)
         await self._say(
             game.chat_id,
@@ -324,6 +335,8 @@ class PartnerManager:
         await self._advance(game)
 
     async def _advance(self, game: PGame) -> None:
+        if self.games.get(game.chat_id) is not game or game.phase != PPhase.CLUE:
+            return
         if game.tasks:
             task = game.tasks.pop()
             if task and task is not asyncio.current_task() and not task.done():
@@ -348,23 +361,27 @@ class PartnerManager:
             )
             return True
 
-        blocked = {game.secret}
+        blocked = {normalise_word(game.secret), normalise_word(game.players[user_id].word)}
         for uid, other in game.players.items():
             if uid == user_id:
                 continue
             for pair in other.clues:
-                blocked.update(pair)
+                blocked.update(normalise_word(word) for word in pair)
         cleaned = []
         for word in words:
             word = word.strip("!؟.,،:;\"'«»")
             if len(word) < 2:
                 await self._say(chat_id, "⚠️ هر کلمه باید حداقل دو حرف باشد.")
                 return True
-            if word in blocked:
+            if normalise_word(word) in blocked:
                 await self._say(chat_id, "⛔ نمی‌توانی کلمهٔ اصلی یا کلمهٔ کس دیگری را بگویی.")
                 return True
             cleaned.append(word)
 
+        if normalise_word(cleaned[0]) == normalise_word(cleaned[1]):
+            await self._say(chat_id, "⚠️ دو راهنما باید متفاوت باشند.")
+            return True
+        game.current_turn = None
         player = game.players[user_id]
         player.clues.append(cleaned)
         await self._say(
@@ -420,6 +437,8 @@ class PartnerManager:
             return False, "رأی‌گیری باز نیست."
         if voter_id not in game.players:
             return False, "شما در این بازی نیستید."
+        if voter_id in game.submitted_votes:
+            return False, "رأی شما قبلاً ثبت شده است."
         if target_id not in game.players:
             return False, "بازیکن معتبر نیست."
         if target_id == voter_id:
@@ -438,11 +457,14 @@ class PartnerManager:
         game = self.games.get(chat_id)
         if not game or game.phase != PPhase.VOTE:
             return False, "رأی‌گیری باز نیست."
+        if voter_id not in game.players or voter_id in game.submitted_votes:
+            return False, "رأی قابل ثبت نیست."
         picked = game.votes.get(voter_id, [])
         if len(picked) != 2:
             return False, "باید دقیقاً دو نفر را انتخاب کنی."
         game.votes[voter_id] = list(dict.fromkeys(picked))
-        done = len([v for v in game.votes.values() if len(v) == 2])
+        game.submitted_votes.add(voter_id)
+        done = len(game.submitted_votes)
         total = len(game.players)
         if done >= total:
             game.cancel_tasks()
@@ -456,7 +478,7 @@ class PartnerManager:
         game.cancel_tasks()
 
         pair_set = set(game.pair_ids)
-        voters = [uid for uid, v in game.votes.items() if len(v) == 2]
+        voters = [uid for uid in game.submitted_votes if len(game.votes.get(uid, [])) == 2]
         correct_voters = [uid for uid in voters if set(game.votes[uid]) == pair_set]
         for uid in voters:
             for target in game.votes[uid]:
@@ -504,7 +526,7 @@ class PartnerManager:
         for player in game.players.values():
             if player.points and self.on_score:
                 try:
-                    await self.on_score(player.user_id, player.points)
+                    await self.on_score(game.chat_id, player.user_id, player.points)
                 except Exception as e:
                     logger.error(f"Score save failed for {player.user_id}: {e}")
 
@@ -522,6 +544,7 @@ class PartnerManager:
     def _drop(self, chat_id: int) -> None:
         game = self.games.pop(chat_id, None)
         if game:
+            game.phase = PPhase.END
             game.cancel_tasks()
 
     async def stop(self, chat_id: int, by_user: int | None = None) -> tuple[bool, str]:

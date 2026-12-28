@@ -7,6 +7,15 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def status_html(text: str) -> str:
+    """Keep game announcements in the same visual format as question cards."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line for line in lines if not all(ch in "━═─ " for ch in line)]
+    if not lines:
+        return "<p> </p>"
+    return f"<h3>{lines[0]}</h3><hr/>" + "".join(f"<p>{line}</p>" for line in lines[1:])
+
+
 async def send_rich_card(bot, chat_id: int, html: str, keyboard=None) -> int | None:
     """Return the message ID, or None when the server rejects rich formatting."""
     args = {"chat_id": chat_id, "rich_message": {"html": html, "is_rtl": True}}
@@ -44,8 +53,8 @@ def difficulty_html(mode: str) -> str:
     return (
         f"<h2>📊 سطح بازی</h2><p>حالت انتخاب‌شده · <b>{escape(labels.get(mode, mode))}</b></p><hr/>"
         "<p>🟢 <b>آسان</b> · واژه‌های روزمره</p>"
-        "<p>🟡 <b>متوسط</b> · واژه‌های علمی و کاربردی</p>"
-        "<p>🔴 <b>سخت</b> · مفاهیم تخصصی‌تر</p>"
+        "<p>🟡 <b>متوسط</b> · اشیا و چیستان‌های روزمره</p>"
+        "<p>🔴 <b>سخت</b> · چیستان‌های فکری و بازی با واژه‌ها</p>"
         "<footer>سطح دلخواه یا انتخاب تصادفی را بزنید.</footer>"
     )
 
@@ -56,7 +65,7 @@ async def edit_rich_card(bot, chat_id: int, message_id: int, html: str, keyboard
             "chat_id": chat_id,
             "message_id": message_id,
             "rich_message": {"html": html, "is_rtl": True},
-            "reply_markup": keyboard.to_dict(),
+            "reply_markup": keyboard.to_dict() if keyboard else None,
         })
         return True
     except (BadRequest, EndPointNotFound) as exc:
