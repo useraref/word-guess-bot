@@ -12,6 +12,7 @@ import sys
 
 from telegram.ext import Application
 from telegram.request import HTTPXRequest
+from game_ui import send_rich_card
 
 import config
 import database as db
@@ -51,6 +52,14 @@ async def post_init(app: Application) -> None:
                 return None
 
     engine.on_update = send_to_chat
+
+    async def send_question(chat_id: int, fallback: str, rich_html: str):
+        message_id = await send_rich_card(app.bot, chat_id, rich_html)
+        if message_id is None:
+            return await send_to_chat(chat_id, fallback)
+        return message_id
+
+    engine.on_question = send_question
 
     async def send_markup(chat_id: int, text: str, keyboard):
         try:

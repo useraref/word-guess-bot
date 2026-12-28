@@ -25,6 +25,7 @@ from telegram.ext import (
 from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
+from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card
 import database as db
 from game_engine import engine, GamePhase
 from partner_mode import partner
@@ -190,6 +191,9 @@ async def handle_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
+    if await send_rich_card(ctx.bot, update.effective_chat.id,
+                            welcome_html(_display_name(user)), _private_main_menu()) is not None:
+        return
     await update.message.reply_text(
         _private_main_menu_text(user), parse_mode=PARSE, reply_markup=_private_main_menu()
     )
@@ -211,6 +215,8 @@ async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     session = engine.get_or_create_session(chat_id)
     session.keyboard_owner = user.id
+    if await send_rich_card(ctx.bot, chat_id, mode_menu_html(), _mode_keyboard("pick")) is not None:
+        return
     await update.message.reply_text(
         f"🎯 <b>{_safe_name(user)} حالت بازی را انتخاب کنید:</b>",
         parse_mode=PARSE, reply_markup=_mode_keyboard("pick"),
@@ -441,10 +447,15 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
 
         if session:
             session._pending_mode = mode
+        keyboard = _difficulty_keyboard("pick", mode)
+        if query.message and await edit_rich_card(
+            query.get_bot(), chat_id, query.message.message_id, difficulty_html(mode), keyboard
+        ):
+            return
         try:
             await query.edit_message_text(
                 text=f"{MODE_NAMES.get(mode, mode)}\n\n📊 <b>سطح سختی را انتخاب کنید:</b>",
-                parse_mode=PARSE, reply_markup=_difficulty_keyboard("pick", mode),
+                parse_mode=PARSE, reply_markup=keyboard,
             )
         except Exception:
             pass

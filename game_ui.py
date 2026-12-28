@@ -1,0 +1,83 @@
+"""Structured Telegram Rich Message layout for game questions."""
+
+from html import escape
+from telegram.error import BadRequest, EndPointNotFound
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+async def send_rich_card(bot, chat_id: int, html: str, keyboard=None) -> int | None:
+    """Return the message ID, or None when the server rejects rich formatting."""
+    args = {"chat_id": chat_id, "rich_message": {"html": html, "is_rtl": True}}
+    if keyboard is not None:
+        args["reply_markup"] = keyboard.to_dict()
+    try:
+        result = await bot.do_api_request("sendRichMessage", api_kwargs=args)
+        return result["message_id"]
+    except (BadRequest, EndPointNotFound) as exc:
+        logger.warning("Rich message unavailable, using standard layout: %s", exc)
+        return None
+
+
+def mode_menu_html() -> str:
+    return (
+        "<h2>🎮 انتخاب حالت بازی</h2><hr/>"
+        "<p><b>عادی</b> · حروف به‌هم‌ریخته را مرتب کنید.</p>"
+        "<p><b>بلیتز</b> · زمان کوتاه‌تر و امتیاز سه‌برابر.</p>"
+        "<p><b>استتار</b> · معما را از روی سرنخ حل کنید.</p>"
+        "<p><b>شریک</b> · کلمه‌های مشترک را با رأی پیدا کنید.</p>"
+        "<footer>حالت مورد نظر را از دکمه‌های زیر انتخاب کنید.</footer>"
+    )
+
+
+def welcome_html(name: str) -> str:
+    return (
+        f"<h2>🎮 بازی حدس کلمه</h2><p>سلام {escape(name)} 👋</p><hr/>"
+        "<p>رتبه خودتان، جدول امتیازات و راهنمای بازی را از منوی زیر ببینید.</p>"
+        "<footer>برای بازی، ربات را به گروه اضافه کنید و /play بزنید.</footer>"
+    )
+
+
+def difficulty_html(mode: str) -> str:
+    labels = {"normal": "عادی", "blitz": "بلیتز", "stealth": "استتار"}
+    return (
+        f"<h2>📊 سطح بازی</h2><p>حالت انتخاب‌شده · <b>{escape(labels.get(mode, mode))}</b></p><hr/>"
+        "<p>🟢 <b>آسان</b> · واژه‌های روزمره</p>"
+        "<p>🟡 <b>متوسط</b> · واژه‌های علمی و کاربردی</p>"
+        "<p>🔴 <b>سخت</b> · مفاهیم تخصصی‌تر</p>"
+        "<footer>سطح دلخواه یا انتخاب تصادفی را بزنید.</footer>"
+    )
+
+
+async def edit_rich_card(bot, chat_id: int, message_id: int, html: str, keyboard) -> bool:
+    try:
+        await bot.do_api_request("editMessageText", api_kwargs={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": {"html": html, "is_rtl": True},
+            "reply_markup": keyboard.to_dict(),
+        })
+        return True
+    except (BadRequest, EndPointNotFound) as exc:
+        logger.warning("Rich edit unavailable, using standard layout: %s", exc)
+        return False
+
+
+def question_rich_html(question, current: int, total: int, level: str) -> str:
+    progress = "●" * min(10, round(current / max(1, total) * 10))
+    progress += "○" * (10 - len(progress))
+    title = f"سؤال {current} از {total}"
+    if question.is_stealth:
+        body = f"<p>{escape(question.description)}</p>"
+        instruction = "پاسخ معما را در گروه بنویسید."
+    else:
+        tiles = "　".join(f"<mark>{escape(letter)}</mark>"
+                           for letter in question.scrambled_word.split(" • "))
+        body = f"<p>{tiles}</p>"
+        instruction = "با این حروف یک کلمه بسازید و در گروه بنویسید."
+    return (
+        f"<h2>🎯 {title}</h2><p>{progress}</p><hr/>"
+        f"<p><b>{escape(level)}</b> · ⏱ {question.timeout} ثانیه</p>"
+        f"{body}<footer>{instruction}</footer>"
+    )

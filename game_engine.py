@@ -29,7 +29,8 @@ from config import (
     STEALTH_HINT_AFTER_SECONDS,
     STEALTH_MULTIPLIER,
 )
-from word_db import get_word, get_stealth_word, verify_guess, Difficulty
+from word_db import get_word, get_stealth_word, get_clue, verify_guess, Difficulty
+from game_ui import question_rich_html
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ class GameEngine:
     def __init__(self) -> None:
         self.sessions = {}
         self.on_update = None
+        self.on_question = None
         self.on_game_end = None
         self.on_leaderboard = None
 
@@ -288,7 +290,10 @@ class GameEngine:
                 f"{_timer_emoji(question.timeout)} {question.timeout} ثانیه"
             )
 
-        if self.on_update:
+        if self.on_question:
+            rich_html = question_rich_html(question, session.question_number, session.total_questions, dl)
+            await self.on_question(chat_id, msg, rich_html)
+        elif self.on_update:
             await self.on_update(chat_id, msg)
 
         if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
@@ -466,16 +471,10 @@ class GameEngine:
         word = question.original_word
         nbsp = "\u200c"
         char_count = len(word.replace(nbsp, ""))
-        if is_stealth:
-            blanks = " _ " * char_count
-            hint = f"💡 <b>راهنما:</b> حرف اول: <b>{word[0]}</b>  {blanks.strip()}"
-        else:
-            if len(word) <= 2:
-                hint = word
-            else:
-                hint_parts = [word[0]] + ["•"] * (len(word) - 2) + [word[-1]]
-                hint = " ".join(hint_parts)
-            hint = f"💡 <b>راهنما:</b> {hint}"
+        clue = get_clue(word, 1 if is_stealth else 0)
+        if not clue:
+            return
+        hint = f"💡 <b>راهنمای سؤال {question.question_number}:</b> {_escape_html(clue)}"
         if self.on_update:
             await self.on_update(chat_id, hint)
 
