@@ -45,6 +45,7 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
             await manager.callback(self.query(game, 2, "start"))
             self.assertEqual(game.phase, "lobby")
             await manager.callback(self.query(game, 2, "join"))
+            await manager.callback(self.query(game, 1, "round1"))
             await manager.callback(self.query(game, 1, "start"))
             self.assertEqual(game.turn, 1)
             await manager.callback(self.query(game, 2, "l0"))
@@ -63,6 +64,8 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
             game = manager.games[1]
+            await manager.callback(self.query(game, 1, "round1"))
+            await manager.callback(self.query(game, 1, "start"))
             self.assertEqual(game.phase, "play")
             for letter in "ببر":
                 await manager.callback(self.query(game, 1, f"l{ALPHABET.index(letter)}"))
@@ -79,6 +82,8 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
             game = manager.games[1]
+            await manager.callback(self.query(game, 1, "round1"))
+            await manager.callback(self.query(game, 1, "start"))
             for word in ("ببر", "نان", "ابر", "موش", "برف", "قلم"):
                 for letter in word:
                     await manager.callback(self.query(game, 1, f"l{ALPHABET.index(letter)}"))

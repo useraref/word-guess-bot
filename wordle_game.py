@@ -19,6 +19,11 @@ from recent_words import RecentWords
 MAX_GUESSES = 6
 MIN_PLAYERS = 2
 MAX_PLAYERS = 6
+ROUND_OPTIONS = (1, 3, 5, 10)
+MAX_ROUNDS = 10
+GREEN_POINTS = 10
+YELLOW_POINTS = 5
+SOLVE_BONUS = 50
 TILES = {"correct": "🟩", "present": "🟨", "absent": "⬛"}
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,12 @@ def evaluate(target: str, guess: str) -> tuple[str, ...]:
     return tuple(result)
 
 
+def score_guess(result: tuple[str, ...], solved: bool = False) -> int:
+    return (result.count("correct") * GREEN_POINTS
+            + result.count("present") * YELLOW_POINTS
+            + (SOLVE_BONUS if solved else 0))
+
+
 @dataclass
 class WordleGame:
     chat_id: int
@@ -53,6 +64,10 @@ class WordleGame:
     phase: str = "lobby"
     target: str = ""
     guesses: list = field(default_factory=list)
+    rounds: int = 3
+    round_number: int = 1
+    scores: dict[int, int] = field(default_factory=dict)
+    last_result: str = ""
     draft: str = ""
     invalid_draft: bool = False
     draft_task: asyncio.Task | None = None
@@ -61,29 +76,47 @@ class WordleGame:
     @property
     def turn(self) -> int:
         players = list(self.players)
-        return players[len(self.guesses) % len(players)]
+        return players[(self.round_number - 1 + len(self.guesses)) % len(players)]
 
     def mention(self, uid: int) -> str:
         return f'<a href="tg://user?id={uid}">{escape(self.players[uid])}</a>'
 
+    def standings(self) -> list[str]:
+        ordered = sorted(self.players, key=lambda uid: -self.scores.get(uid, 0))
+        lines = []
+        previous = None
+        rank = 0
+        for position, uid in enumerate(ordered, 1):
+            score = self.scores.get(uid, 0)
+            if score != previous:
+                rank = position
+            lines.append(f"{rank}. {self.mention(uid)} · {score} امتیاز")
+            previous = score
+        return lines
+
     def render(self) -> str:
         if self.phase == "stopped" and not self.target:
             return "🟩 <b>وردل</b>\n⏹ بازی متوقف شد."
-        if self.phase == "lobby":
+        if self.phase in ("lobby", "setup"):
             names = "، ".join(self.mention(uid) for uid in self.players)
-            return (
-                "🟩 <b>وردل گروهی</b>\n"
-                "━━━━━━━━━━━━\n"
-                f"👥 بازیکنان {len(self.players)}/{MAX_PLAYERS}\n{names}\n\n"
-                "با دکمه شرکت وارد شوید. شروع بازی با سازنده است."
-            )
+            title = "وردل چندنفره" if self.group else "وردل تک‌نفره"
+            lines = [f"🟩 <b>{title}</b>", "━━━━━━━━━━━━"]
+            if self.group:
+                lines.extend([f"👥 بازیکنان {len(self.players)}/{MAX_PLAYERS}", names])
+            lines.extend([f"🔁 تعداد دورها · <b>{self.rounds}</b>",
+                          "تعداد دور را انتخاب کنید و سپس بازی را شروع کنید.",
+                          f"🟩 {GREEN_POINTS} امتیاز برای جای درست · 🟨 {YELLOW_POINTS} برای جای دیگر",
+                          f"🏆 پاداش کشف کلمه · {SOLVE_BONUS} امتیاز"])
+            return "\n".join(lines)
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
-        lines = [f"🟩 <b>{title}</b>", f"🔤 {len(self.target)} حرف · حدس {len(self.guesses)}/{MAX_GUESSES}", ""]
+        lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}",
+                 f"🔤 {len(self.target)} حرف · حدس {len(self.guesses)}/{MAX_GUESSES}", ""]
         for uid, word, result in self.guesses:
             tiles = " · ".join(f"{TILES[cell]} <b>{escape(letter)}</b>"
                                for letter, cell in zip(word, result))
             who = f" · {self.mention(uid)}" if self.group else ""
-            lines.append(f"\u200f{tiles}{who}")
+            points = score_guess(result, word == self.target)
+            lines.append(f"\u200f{tiles}{who} · +{points}")
         if self.phase == "play":
             if self.invalid_draft:
                 lines.append(" ".join("🟥" for _ in self.target))
@@ -97,6 +130,11 @@ class WordleGame:
                 lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
             lines.append("🟩 جای درست · 🟨 جای دیگر · ⬛ در کلمه نیست")
+            lines.extend(["", "🏅 <b>امتیاز تا این لحظه</b>", *self.standings()])
+        elif self.phase == "between":
+            lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(self.target)}</b>",
+                          "", "🏅 <b>جدول امتیازات</b>", *self.standings(),
+                          "برای ادامه، دور بعد را شروع کنید."])
         elif self.phase == "stopped":
             lines.extend(["", "⏹ بازی متوقف شد."])
             if self.target:
@@ -107,15 +145,24 @@ class WordleGame:
                           f"🔐 پاسخ · <b>{escape(self.target)}</b>"])
             if won and self.group:
                 lines.append(f"🎉 حدس آخر · {self.mention(self.guesses[-1][0])}")
+            lines.extend(["", "🏆 <b>رتبه‌بندی نهایی</b>", *self.standings()])
         return "\n".join(lines)
 
     def keyboard(self) -> Keyboard | None:
         def button(label, action, style=None):
             return Button(label, callback_data=f"wdl:{self.token}:{action}", style=style)
 
-        if self.phase == "lobby":
-            return Keyboard([[button("🙋 شرکت", "join", "primary"), button("🚪 خروج", "leave")],
-                             [button("▶️ شروع بازی", "start", "success")]])
+        if self.phase in ("lobby", "setup"):
+            rows = []
+            if self.group:
+                rows.append([button("🙋 شرکت", "join", "primary"), button("🚪 خروج", "leave")])
+            rows.append([button(f"{'✅ ' if self.rounds == n else ''}{n} دور", f"round{n}")
+                         for n in ROUND_OPTIONS])
+            rows.append([button("➖ یک دور", "less"), button("➕ یک دور", "more")])
+            rows.append([button("▶️ شروع بازی", "start", "success")])
+            return Keyboard(rows)
+        if self.phase == "between":
+            return Keyboard([[button("▶️ دور بعد", "next", "success")]])
         if self.phase != "play":
             return None
         rows = [[button(letter, f"l{index}") for index, letter in
@@ -141,7 +188,19 @@ class WordleManager:
         fresh = [word for word in pool if word not in recent]
         game.target = random.choice(fresh or pool)
         self.recent.remember(game.chat_id, game.target)
+        game.guesses.clear()
+        game.draft = ""
+        game.invalid_draft = False
         game.phase = "play"
+
+    def _finish_round(self, game: WordleGame):
+        solved = bool(game.guesses and game.guesses[-1][1] == game.target)
+        if solved:
+            uid = game.guesses[-1][0]
+            game.last_result = f"🏆 کلمه را {game.mention(uid)} پیدا کرد."
+        else:
+            game.last_result = "🏁 فرصت‌های این دور تمام شد."
+        game.phase = "end" if game.round_number >= game.rounds else "between"
 
     async def open(self, bot, chat_id: int, uid: int, name: str, group: bool,
                    message_id: int = 0):
@@ -150,7 +209,7 @@ class WordleManager:
                 return
             game = WordleGame(chat_id, uid, group, players={uid: name})
             if not group:
-                self._start(game)
+                game.phase = "setup"
             self.games[chat_id] = game
             try:
                 if message_id:
@@ -223,15 +282,23 @@ class WordleManager:
                 await query.answer("بازی پایان یافته است.")
                 return
             note = ""
-            if game.phase == "lobby":
-                if action == "join":
+            if game.phase in ("lobby", "setup"):
+                if action in {f"round{n}" for n in ROUND_OPTIONS} | {"less", "more"}:
+                    if uid != game.owner:
+                        note = "فقط سازنده می‌تواند تعداد دور را تعیین کند."
+                    elif action in ("less", "more"):
+                        change = 1 if action == "more" else -1
+                        game.rounds = min(MAX_ROUNDS, max(1, game.rounds + change))
+                    else:
+                        game.rounds = int(action[5:])
+                elif action == "join" and game.group:
                     if uid in game.players:
                         note = "قبلاً وارد شده‌اید."
                     elif len(game.players) >= MAX_PLAYERS:
                         note = "ظرفیت تکمیل است."
                     else:
                         game.players[uid] = query.from_user.first_name or "بازیکن"
-                elif action == "leave":
+                elif action == "leave" and game.group:
                     if uid == game.owner:
                         note = "سازنده با /done بازی را متوقف می‌کند."
                     else:
@@ -239,7 +306,7 @@ class WordleManager:
                 elif action == "start":
                     if uid != game.owner:
                         note = "فقط سازنده می‌تواند شروع کند."
-                    elif len(game.players) < MIN_PLAYERS:
+                    elif game.group and len(game.players) < MIN_PLAYERS:
                         note = "حداقل دو بازیکن لازم است."
                     else:
                         self._start(game)
@@ -273,12 +340,22 @@ class WordleManager:
                         note = "این کلمه قبلاً ثبت شده است."
                     else:
                         game.invalid_draft = False
-                        game.guesses.append((uid, word, evaluate(game.target, word)))
+                        result = evaluate(game.target, word)
+                        game.guesses.append((uid, word, result))
+                        game.scores[uid] = game.scores.get(uid, 0) + score_guess(result, word == game.target)
                         game.draft = ""
                         if word == game.target or len(game.guesses) >= MAX_GUESSES:
-                            game.phase = "end"
+                            self._finish_round(game)
                 else:
                     note = "دکمه نامعتبر است."
+            elif game.phase == "between":
+                if action != "next":
+                    note = "دکمه نامعتبر است."
+                elif uid != game.owner:
+                    note = "فقط سازنده می‌تواند دور بعد را شروع کند."
+                else:
+                    game.round_number += 1
+                    self._start(game)
             else:
                 note = "بازی پایان یافته است."
             draft_action = action in ("back", "clear") or (action.startswith("l") and action[1:].isdigit())

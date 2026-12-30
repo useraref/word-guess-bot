@@ -48,6 +48,10 @@ class InvalidGuessTests(unittest.IsolatedAsyncioTestCase):
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
             game = manager.games[1]
+            await manager.callback(SimpleNamespace(
+                message=SimpleNamespace(chat=SimpleNamespace(id=1), message_id=7),
+                data=f"wdl:{game.token}:start", from_user=SimpleNamespace(id=1),
+                answer=AsyncMock(), get_bot=lambda: None))
             invalid = next(w for w in ("ژژژ", "ضظض", "ثثث") if w not in WORDS)
             game.draft = invalid
             def query(action):
