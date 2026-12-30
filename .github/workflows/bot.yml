@@ -1,11 +1,18 @@
 name: Word Guess Bot
 
 on:
+  push:
+    branches:
+      - main
   schedule:
     # هر ۶ ساعت ری‌استارت شود
     - cron: '0 */6 * * *'
   
   workflow_dispatch:
+
+concurrency:
+  group: word-guess-bot
+  cancel-in-progress: true
 
 jobs:
   run-bot:

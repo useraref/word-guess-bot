@@ -129,7 +129,7 @@ def _private_main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 رتبه من", callback_data="pm_rank", style="primary"),
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top", style="success"),
         ],
-        [InlineKeyboardButton("🟩 وردل تک‌نفره", callback_data="wdl:solo", style="success")],
+        [InlineKeyboardButton("🟩 وردل", callback_data="wdl:solo", style="success")],
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -139,7 +139,7 @@ def _private_main_menu() -> InlineKeyboardMarkup:
 
 def _mode_keyboard(prefix: str = "pick") -> InlineKeyboardMarkup:
     keyboard = [
-        [InlineKeyboardButton("🟩 وردل گروهی", callback_data="wdl:open", style="success")],
+        [InlineKeyboardButton("🟩 وردل", callback_data="wdl:open", style="success")],
         [InlineKeyboardButton("🎮 عادی", callback_data=f"{prefix}_mode_normal", style="primary")],
         [InlineKeyboardButton("⚡ بلیتز برق (3x)", callback_data=f"{prefix}_mode_blitz", style="danger")],
         [InlineKeyboardButton("🕵️ استتار (2x)", callback_data=f"{prefix}_mode_stealth")],
@@ -206,7 +206,7 @@ async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         bot_username = ctx.bot.username
         add_url = f"https://t.me/{bot_username}?startgroup=true"
         keyboard = [
-            [InlineKeyboardButton("🟩 وردل تک‌نفره", callback_data="wdl:solo", style="success")],
+            [InlineKeyboardButton("🟩 وردل", callback_data="wdl:solo", style="success")],
             [InlineKeyboardButton("➕ اضافه کردن به گروه", url=add_url, style="primary")],
         ]
         await update.message.reply_text(
