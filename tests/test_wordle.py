@@ -41,7 +41,7 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()) as edit, \
              patch("wordle_game.random.choice", return_value="دوچرخه"):
             await manager.open(None, -1, 1, "A", True)
-            game = manager.games[-1]
+            game = next(iter(manager.pending.values()))
             await manager.callback(self.query(game, 2, "start"))
             self.assertEqual(game.phase, "lobby")
             await manager.callback(self.query(game, 2, "join"))
@@ -63,7 +63,7 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()), \
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
-            game = manager.games[1]
+            game = next(iter(manager.pending.values()))
             await manager.callback(self.query(game, 1, "round1"))
             await manager.callback(self.query(game, 1, "start"))
             self.assertEqual(game.phase, "play")
@@ -81,7 +81,7 @@ class WordleFlowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()), \
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
-            game = manager.games[1]
+            game = next(iter(manager.pending.values()))
             await manager.callback(self.query(game, 1, "round1"))
             await manager.callback(self.query(game, 1, "start"))
             for word in ("ببر", "نان", "ابر", "موش", "برف", "قلم"):

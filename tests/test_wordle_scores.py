@@ -29,7 +29,7 @@ class ScoreTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()) as edit, \
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, -1, 1, "A", True)
-            game = manager.games[-1]
+            game = next(iter(manager.pending.values()))
             async def act(uid, action):
                 query = self.query(game, uid, action)
                 await manager.callback(query)
@@ -67,7 +67,7 @@ class ScoreTests(unittest.IsolatedAsyncioTestCase):
         manager = WordleManager()
         with patch("wordle_game.send_rich_card", AsyncMock(return_value=42)):
             await manager.open(None, -1, 1, "A", True)
-        game = manager.games[-1]
+        game = next(iter(manager.pending.values()))
         game.players.update({2: "B", 3: "C"})
         game.scores = {1: 20, 2: 20, 3: 5}
         self.assertEqual([rank for rank, _, _ in game.ranked_scores()], [1, 1, 3])

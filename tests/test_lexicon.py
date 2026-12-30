@@ -47,7 +47,7 @@ class InvalidGuessTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()) as edit, \
              patch("wordle_game.random.choice", return_value="چتر"):
             await manager.open(None, 1, 1, "A", False)
-            game = manager.games[1]
+            game = next(iter(manager.pending.values()))
             await manager.callback(SimpleNamespace(
                 message=SimpleNamespace(chat=SimpleNamespace(id=1), message_id=7),
                 data=f"wdl:{game.token}:start", from_user=SimpleNamespace(id=1),

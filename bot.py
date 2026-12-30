@@ -648,6 +648,9 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     data = query.data or ""
     menu_action = data in ("wdl:open", "wdl:solo") or data.startswith(("wdl:menu:", "wdl:mode:"))
     if not menu_action:
+        if data.endswith(":start") and update.effective_chat and _is_game_running(update.effective_chat.id):
+            await query.answer("بازی دیگری در این گفتگو فعال است.")
+            return
         await wordle.callback(query)
         return
     chat, user = update.effective_chat, query.from_user

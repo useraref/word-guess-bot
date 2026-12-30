@@ -24,7 +24,7 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()) as edit, \
              patch("wordle_game.random.choice", side_effect=["گلاب", "چتر"]):
             await manager.open(None, -1, 1, "A", True)
-            game = manager.games[-1]
+            game = next(iter(manager.pending.values()))
             async def act(uid, action):
                 await manager.callback(self.query(game, uid, action))
             await act(2, "join")
@@ -59,7 +59,7 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_edit", AsyncMock()), \
              patch("wordle_game.random.choice", side_effect=["چتر", "گلاب"]):
             await manager.open(None, 1, 1, "A", False)
-            game = manager.games[1]
+            game = next(iter(manager.pending.values()))
             self.assertEqual(game.phase, "setup")
             async def act(action):
                 await manager.callback(self.query(game, 1, action))

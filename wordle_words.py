@@ -1,5 +1,6 @@
 """Persian Wordle vocabulary. Words are stored without spaces or diacritics."""
 
+from functools import lru_cache
 from word_db import normalise_word
 from word_content import BY_WORD
 from persian_lexicon import load_words
@@ -53,9 +54,19 @@ _CURATED = frozenset(
 )
 WORDS = _CURATED | frozenset(
     w for name in ("common", "dehkhoda", "upc") for w in load_words(name)
-    if 3 <= len(w) <= 7 and set(w) <= LETTER_SET
+    if 3 <= len(w) <= 9 and set(w) <= LETTER_SET
 )
 # Use familiar words as answers, while accepting the larger dictionary for guesses.
 _TARGETS = _CURATED | load_words("common")
 SOLO_TARGETS = tuple(sorted(w for w in _TARGETS if 3 <= len(w) <= 5))
 GROUP_TARGETS = tuple(sorted(w for w in _TARGETS if 6 <= len(w) <= 7))
+
+
+@lru_cache(maxsize=6)
+def difficulty_targets(group: bool, difficulty: str) -> tuple[str, ...]:
+    lengths = {
+        (False, "easy"): (3, 4), (False, "medium"): (4, 5), (False, "hard"): (6, 7),
+        (True, "easy"): (5, 6), (True, "medium"): (6, 7), (True, "hard"): (8, 9),
+    }
+    low, high = lengths[group, difficulty]
+    return tuple(sorted(w for w in _TARGETS if low <= len(w) <= high))
