@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, patch
 
 import database as db
 import game_engine as game
-import partner_mode as partner
 from bot import _mode_keyboard, _difficulty_keyboard, _private_main_menu
 from telegram.ext import Application, ChatMemberHandler
 from bot import setup_handlers
@@ -79,20 +78,3 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await db.get_group_leaderboard(5))[0]["score"], 12)
                 finally:
                     await db.close()
-
-
-class PartnerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_join_timeout_can_start_game(self):
-        manager = partner.PartnerManager()
-        manager.on_update = AsyncMock()
-        manager.on_kb = AsyncMock(return_value=1)
-        manager._assign_words = AsyncMock(return_value=True)
-        manager._start_round = AsyncMock()
-        with patch.object(partner, "JOIN_SECONDS", 0):
-            await manager.start_join(1, 1, "A")
-            for uid in range(2, partner.MIN_PLAYERS + 1):
-                await manager.join(1, uid, str(uid))
-            task = manager.games[1].tasks[0]
-            await task
-            self.assertEqual(manager.games[1].phase, partner.PPhase.CLUE)
-            manager._start_round.assert_awaited_once()

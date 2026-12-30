@@ -18,7 +18,6 @@ import config
 import database as db
 from bot import setup_handlers
 from game_engine import engine
-from partner_mode import partner
 
 # ── Logging ───────────────────────────────────────────────
 
@@ -64,29 +63,6 @@ async def post_init(app: Application) -> None:
 
     engine.on_question = send_question
 
-    async def send_markup(chat_id: int, text: str, keyboard):
-        try:
-            message_id = await send_rich_card(app.bot, chat_id, status_html(text), keyboard)
-            if message_id is not None:
-                return message_id
-            msg = await app.bot.send_message(
-                chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
-            )
-            return msg.message_id
-        except Exception as e:
-            logger.error(f"Failed to send keyboard message to {chat_id}: {e}")
-            return None
-
-    async def send_dm(user_id: int, text: str) -> bool:
-        try:
-            if await send_rich_card(app.bot, user_id, status_html(text)) is not None:
-                return True
-            await app.bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to send private message to {user_id}: {e}")
-            return False
-
     async def on_game_end(chat_id: int, player_ids: list[int]) -> None:
         await db.increment_games_played_bulk(player_ids)
         await db.increment_group_games_played(chat_id, player_ids)
@@ -105,18 +81,6 @@ async def post_init(app: Application) -> None:
                 await send_to_chat(chat_id, text)
 
     engine.on_game_end = on_game_end
-
-    # Partner (شریک) mode wiring
-    partner.on_update = send_to_chat
-    partner.on_kb = send_markup
-    partner.on_dm = send_dm
-    async def save_partner_score(chat_id: int, user_id: int, points: int) -> None:
-        await db.get_or_create_player(user_id)
-        await db.add_score(user_id, points)
-        await db.update_group_score(chat_id, user_id, points)
-
-    partner.on_score = save_partner_score
-    partner.on_game_end = on_game_end
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats

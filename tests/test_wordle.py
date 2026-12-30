@@ -4,9 +4,15 @@ from unittest.mock import AsyncMock, patch
 
 from wordle_game import WordleManager, evaluate
 from wordle_words import ALPHABET, GROUP_TARGETS, SOLO_TARGETS
+from bot import _mode_keyboard
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_play_menu_offers_wordle(self):
+        buttons = [b.callback_data for row in _mode_keyboard().inline_keyboard for b in row]
+        self.assertIn("wdl:open", buttons)
+        self.assertFalse(any("partner" in (data or "") for data in buttons))
+
     def test_positions_and_duplicates(self):
         self.assertEqual(evaluate("چتر", "ببر"), ("absent", "absent", "correct"))
         self.assertEqual(evaluate("کتاب", "کباب"), ("correct", "absent", "correct", "correct"))

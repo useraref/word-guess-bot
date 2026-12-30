@@ -1,7 +1,7 @@
 """
 Telegram bot handlers for the Persian word-guessing game.
 
-Modes: normal, blitz, stealth, and partner (شریک).
+Modes: normal, blitz, stealth, and Wordle.
 Group-only: games run in group chats. Private chat has a small menu.
 """
 
@@ -28,7 +28,6 @@ import config
 from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html
 import database as db
 from game_engine import engine, GamePhase
-from partner_mode import partner
 from wordle_game import wordle
 
 logger = logging.getLogger(__name__)
@@ -101,15 +100,14 @@ def _is_starter(chat_id: int, user_id: int) -> bool:
 
 
 PRIVATE_MSG = (
-    "🎮 <b>این بازی فقط در گروه کار می‌کند!</b>\n\n"
-    "من را به یک گروه اضافه کنید و دستور <code>/play</code> را بزنید."
+    "🎮 <b>انتخاب بازی</b>\n\n"
+    "وردل را همین‌جا تک‌نفره بازی کنید. برای بازی گروهی، ربات را به گروه اضافه کنید و /play بزنید."
 )
 
 MODE_NAMES = {
     "normal": "🎮 عادی",
     "blitz": "⚡ بلیتز برق (3x)",
     "stealth": "🕵️ استتار (2x)",
-    "partner": "🤝 شریک",
 }
 
 
@@ -119,8 +117,8 @@ def _private_main_menu_text(user) -> str:
     return (
         f"سلام {_safe_name(user)}! 👋\n\n"
         "🎮 <b>بازی حدس کلمه فارسی</b>\n\n"
-        "⚠️ <b>بازی فقط در گروه اجرا می‌شود!</b>\n"
-        "من را به گروه اضافه کنید و /play بزنید.\n\n"
+        "🟩 برای وردل تک‌نفره دکمه زیر را بزنید.\n"
+        "برای بازی گروهی، من را به گروه اضافه کنید و /play بزنید.\n\n"
         "از دکمه‌های زیر استفاده کنید:"
     )
 
@@ -141,11 +139,10 @@ def _private_main_menu() -> InlineKeyboardMarkup:
 
 def _mode_keyboard(prefix: str = "pick") -> InlineKeyboardMarkup:
     keyboard = [
+        [InlineKeyboardButton("🟩 وردل گروهی", callback_data="wdl:open", style="success")],
         [InlineKeyboardButton("🎮 عادی", callback_data=f"{prefix}_mode_normal", style="primary")],
         [InlineKeyboardButton("⚡ بلیتز برق (3x)", callback_data=f"{prefix}_mode_blitz", style="danger")],
         [InlineKeyboardButton("🕵️ استتار (2x)", callback_data=f"{prefix}_mode_stealth")],
-        [InlineKeyboardButton("🤝 شریک (بازی گروهی)", callback_data=f"{prefix}_mode_partner", style="success")],
-        [InlineKeyboardButton("🟩 وردل گروهی", callback_data="wdl:open", style="primary")],
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -208,13 +205,16 @@ async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_group(update):
         bot_username = ctx.bot.username
         add_url = f"https://t.me/{bot_username}?startgroup=true"
-        keyboard = [[InlineKeyboardButton("➕ اضافه کردن به گروه", url=add_url, style="primary")]]
+        keyboard = [
+            [InlineKeyboardButton("🟩 وردل تک‌نفره", callback_data="wdl:solo", style="success")],
+            [InlineKeyboardButton("➕ اضافه کردن به گروه", url=add_url, style="primary")],
+        ]
         await update.message.reply_text(
             PRIVATE_MSG, parse_mode=PARSE, reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return
     chat_id = update.effective_chat.id
-    if _is_game_running(chat_id) or partner.is_active(chat_id):
+    if _is_game_running(chat_id):
         await update.message.reply_text("⚠️ <b>بازی در حال اجراست!</b>\n/done بزنید.", parse_mode=PARSE)
         return
     user = update.effective_user
@@ -233,12 +233,6 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     if wordle.is_active(chat_id):
         await wordle.stop(ctx.bot, chat_id, user.id)
-        return
-
-    if partner.is_active(chat_id):
-        ok, msg = await partner.stop(chat_id, user.id)
-        if not ok:
-            await update.message.reply_text(msg)
         return
 
     session = engine.sessions.get(chat_id)
@@ -317,9 +311,10 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "• 🎮 <b>عادی:</b> حروف به‌هم‌ریخته را حدس بزنید\n"
         "• ⚡ <b>بلیتز:</b> ۱۰ ثانیه | 3x امتیاز\n"
         "• 🕵️ <b>استتار:</b> معما | 2x امتیاز\n"
-        "• 🤝 <b>شریک:</b> بازی گروهی حرف زدن و رأی‌گیری\n\n"
+        "• 🟩 <b>وردل:</b> شش حدس برای پیدا کردن کلمه مخفی\n"
         "👤 <b>دستورات گروه:</b>\n"
         "  /play – شروع بازی\n"
+        "  /wordle – وردل گروهی یا تک‌نفره\n"
         "  /done – پایان بازی\n"
         "  /rank – رتبه شما\n"
         "  /top – جدول امتیازات\n"
@@ -329,55 +324,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(text, parse_mode=PARSE)
 
 
-# ── Partner callbacks ─────────────────────────────────────
 
-async def _handle_partner_callback(query, data: str) -> bool:
-    user = query.from_user
-    chat_id = _get_chat_id(query)
-    if not chat_id:
-        return True
-
-    if data == "pr_join":
-        ok, msg = await partner.join(chat_id, user.id, _display_name(user))
-        try:
-            await query.answer(msg, show_alert=not ok)
-        except Exception:
-            pass
-        return True
-
-    if data == "pr_start":
-        ok, msg = await partner.begin(chat_id, user.id)
-        try:
-            await query.answer(msg, show_alert=not ok)
-        except Exception:
-            pass
-        return True
-
-    if data.startswith("pr_v_"):
-        try:
-            target_id = int(data.replace("pr_v_", ""))
-        except ValueError:
-            await query.answer()
-            return True
-        ok, msg = await partner.vote(chat_id, user.id, target_id)
-        try:
-            await query.answer(msg, show_alert=not ok)
-        except Exception:
-            pass
-        return True
-
-    if data == "pr_go":
-        ok, msg = await partner.submit_vote(chat_id, user.id)
-        try:
-            await query.answer(msg, show_alert=not ok)
-        except Exception:
-            pass
-        return True
-
-    return False
-
-
-# ── Callback Handler ──────────────────────────────────────
+# Callback handlers
 
 async def _edit_status(query, text, keyboard) -> None:
     if query.message and await edit_rich_card(
@@ -397,11 +345,6 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         return
     logger.info(f"Callback: data={data}, user={user.id}")
 
-    # Partner mode callbacks answer themselves.
-    if data.startswith("pr_"):
-        await _handle_partner_callback(query, data)
-        return
-
     # ALWAYS answer first to prevent loading spinner
     try:
         await query.answer()
@@ -416,7 +359,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         chat_type = query.message.chat.type if query.message and query.message.chat else None
         if chat_type not in ("group", "supergroup"):
             return
-        if (_is_game_running(chat_id) or partner.is_active(chat_id)) and not _is_starter(chat_id, user.id):
+        if (_is_game_running(chat_id)) and not _is_starter(chat_id, user.id):
             try: await query.answer("⛔ بازی در حال اجراست!", show_alert=True)
             except Exception: pass
             return
@@ -440,7 +383,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         chat_type = query.message.chat.type if query.message and query.message.chat else None
         if chat_type not in ("group", "supergroup"):
             return
-        if (_is_game_running(chat_id) or partner.is_active(chat_id)) and not _is_starter(chat_id, user.id):
+        if (_is_game_running(chat_id)) and not _is_starter(chat_id, user.id):
             try: await query.answer("⛔ بازی در حال اجراست!", show_alert=True)
             except Exception: pass
             return
@@ -448,21 +391,6 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         if session and session.keyboard_owner and user.id != session.keyboard_owner:
             try: await query.answer("⛔ فقط کسی که /play زده می‌تواند.", show_alert=True)
             except Exception: pass
-            return
-
-        if mode == "partner":
-            if partner.is_active(chat_id) or _is_game_running(chat_id):
-                try: await query.answer("⛔ بازی در حال اجراست!", show_alert=True)
-                except Exception: pass
-                return
-            try:
-                await query.edit_message_text(
-                    text="🤝 <b>بازی شریک</b>\n\n⏳ در حال آماده‌سازی اتاق...",
-                    parse_mode=PARSE,
-                )
-            except Exception:
-                pass
-            await partner.start_join(chat_id, user.id, _display_name(user))
             return
 
         if session:
@@ -494,7 +422,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         chat_type = query.message.chat.type if query.message and query.message.chat else None
         if chat_type not in ("group", "supergroup"):
             return
-        if (_is_game_running(chat_id) or partner.is_active(chat_id)) and not _is_starter(chat_id, user.id):
+        if (_is_game_running(chat_id)) and not _is_starter(chat_id, user.id):
             try: await query.answer("⛔ بازی در حال اجراست!", show_alert=True)
             except Exception: pass
             return
@@ -580,7 +508,6 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             "🎮 عادی: حالت معمولی بازی\n"
             "⚡ بلیتز: ۱۰ ثانیه | 3x\n"
             "🕵️ استتار: معما | 2x\n"
-            "🤝 شریک: بازی گروهی حرف زدن و رأی‌گیری\n\n"
             "برای شروع، ربات را به گروه اضافه کنید و /play بزنید."
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
@@ -602,7 +529,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         return
 
 
-# ── Message handler (group guesses and partner clues) ─────
+# ── Message handler (group guesses) ─────
 
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_group(update):
@@ -610,12 +537,6 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     chat_id = update.effective_chat.id
     user = update.effective_user
     text = update.message.text.strip()
-
-    # Partner mode: clue words during a turn.
-    if partner.is_active(chat_id):
-        handled = await partner.handle_message(chat_id, user.id, _display_name(user), text)
-        if handled:
-            return
 
     session = engine.sessions.get(chat_id)
     if not session or session.phase != GamePhase.PLAYING:
@@ -692,7 +613,7 @@ async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if wordle.is_active(chat.id):
         return
-    if _is_game_running(chat.id) or partner.is_active(chat.id):
+    if _is_game_running(chat.id):
         await update.message.reply_text("بازی دیگری در این گروه فعال است.")
         return
     await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), _is_group(update))
@@ -708,7 +629,7 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     if not chat or not query.message or (query.data == "wdl:solo" and chat.type != "private"):
         await query.answer("این گزینه در دسترس نیست.")
         return
-    if wordle.is_active(chat.id) or _is_game_running(chat.id) or partner.is_active(chat.id):
+    if wordle.is_active(chat.id) or _is_game_running(chat.id):
         await query.answer("بازی دیگری فعال است.")
         return
     session = engine.sessions.get(chat.id)
