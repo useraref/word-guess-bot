@@ -2,10 +2,19 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from wordle_game import WordleManager
+from wordle_game import WordleGame, WordleManager, evaluate
 
 
 class ScoreTests(unittest.IsolatedAsyncioTestCase):
+    def test_guess_display_is_word_and_circles(self):
+        game = WordleGame(1, 1, True, players={1: "Alice", 2: "Bob"}, phase="play", target="چتر")
+        game.guesses.append((1, "چرب", evaluate("چتر", "چرب")))
+        game.scores[1] = 15
+        rendered = game.render()
+        self.assertIn("<b>چرب</b>  🟢🟡⚫", rendered)
+        self.assertNotIn("+15", rendered)
+        self.assertNotIn("سه نفر برتر", rendered)
+
     def query(self, game, uid, action):
         return SimpleNamespace(
             message=SimpleNamespace(chat=SimpleNamespace(id=game.chat_id), message_id=game.message_id),
@@ -50,7 +59,7 @@ class ScoreTests(unittest.IsolatedAsyncioTestCase):
             query = await act(99, "mine")
             query.answer.assert_awaited_once_with("شما در این بازی شرکت نکرده‌اید.", show_alert=True)
             await act(2, "backscore")
-            self.assertIn("سه نفر برتر نهایی", game.render())
+            self.assertIn("کلمه پیدا شد", game.render())
 
     async def test_ties_share_rank(self):
         manager = WordleManager()

@@ -47,8 +47,9 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             await act(2, "submit")
             self.assertEqual(game.phase, "end")
             self.assertEqual(game.scores, {1: 20, 2: 170})
-            self.assertIn("2</a> · 170", game.render())
-            self.assertIn("سه نفر برتر نهایی", game.render())
+            self.assertTrue(any("2</a> · 170" in line for line in game.standings()))
+            self.assertNotIn("170 امتیاز", game.render())
+            self.assertIn("کلمه پیدا شد", game.render())
             self.assertFalse(manager.is_active(-1))
             self.assertTrue(all(call.args[1].message_id == 42 for call in edit.await_args_list))
 

@@ -61,7 +61,7 @@ class InvalidGuessTests(unittest.IsolatedAsyncioTestCase):
                     answer=AsyncMock(), get_bot=lambda: None)
             await manager.callback(query("submit"))
             self.assertTrue(game.invalid_draft)
-            self.assertEqual(game.render().count("🟥"), len(game.target) + 1)
+            self.assertEqual(game.render().count("🔴"), len(game.target))
             self.assertEqual(game.guesses, [])
             self.assertEqual(game.draft, invalid)
             self.assertTrue(edit.await_count)

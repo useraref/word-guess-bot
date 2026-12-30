@@ -25,7 +25,7 @@ GREEN_POINTS = 10
 YELLOW_POINTS = 5
 SOLVE_BONUS = 50
 SCORE_PAGE_SIZE = 5
-TILES = {"correct": "🟩", "present": "🟨", "absent": "⬛"}
+TILES = {"correct": "🟢", "present": "🟡", "absent": "⚫"}
 logger = logging.getLogger(__name__)
 
 
@@ -131,19 +131,13 @@ class WordleGame:
                           f"🏆 پاداش کشف کلمه · {SOLVE_BONUS} امتیاز"])
             return "\n".join(lines)
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
-        lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}",
-                 f"🔤 {len(self.target)} حرف · حدس {len(self.guesses)}/{MAX_GUESSES}", ""]
+        lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}", ""]
         for uid, word, result in self.guesses:
-            tiles = " · ".join(f"{TILES[cell]} <b>{escape(letter)}</b>"
-                               for letter, cell in zip(word, result))
-            who = f" · {self.mention(uid)}" if self.group else ""
-            points = score_guess(result, word == self.target)
-            lines.append(f"\u200f{tiles}{who} · +{points}")
+            circles = "".join(TILES[cell] for cell in result)
+            lines.append(f"\u200f<b>{escape(word)}</b>  {circles}")
         if self.phase == "play":
             if self.invalid_draft:
-                lines.append(" ".join("🟥" for _ in self.target))
-            for _ in range(MAX_GUESSES - len(self.guesses) - int(self.invalid_draft)):
-                lines.append(" ".join("⬜" for _ in self.target))
+                lines.append(f"\u200f<b>{escape(self.draft)}</b>  " + "🔴" * len(self.target))
             lines.append("")
             if self.group:
                 lines.append(f"👉 نوبت {self.mention(self.turn)}")
@@ -151,11 +145,9 @@ class WordleGame:
             if self.invalid_draft:
                 lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
-            lines.append("🟩 جای درست · 🟨 جای دیگر · ⬛ در کلمه نیست")
-            lines.extend(["", "🏅 <b>سه نفر برتر</b>", *self.standings(top=3)])
+            lines.append("🟢 جای درست · 🟡 جای دیگر · ⚫ در کلمه نیست")
         elif self.phase == "between":
             lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(self.target)}</b>",
-                          "", "🏅 <b>سه نفر برتر</b>", *self.standings(top=3),
                           "برای ادامه، دور بعد را شروع کنید."])
         elif self.phase == "stopped":
             lines.extend(["", "⏹ بازی متوقف شد."])
@@ -167,7 +159,6 @@ class WordleGame:
                           f"🔐 پاسخ · <b>{escape(self.target)}</b>"])
             if won and self.group:
                 lines.append(f"🎉 حدس آخر · {self.mention(self.guesses[-1][0])}")
-            lines.extend(["", "🏆 <b>سه نفر برتر نهایی</b>", *self.standings(top=3)])
         return "\n".join(lines)
 
     def keyboard(self) -> Keyboard | None:
