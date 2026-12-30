@@ -115,11 +115,12 @@ MODE_NAMES = {
 
 def _private_main_menu_text(user) -> str:
     return (
-        f"سلام {_safe_name(user)}! 👋\n\n"
-        "🎮 <b>بازی حدس کلمه فارسی</b>\n\n"
-        "🟩 برای وردل تک‌نفره دکمه زیر را بزنید.\n"
-        "برای بازی گروهی، من را به گروه اضافه کنید و /play بزنید.\n\n"
-        "از دکمه‌های زیر استفاده کنید:"
+        "🎮 <b>واژه‌لند | سرزمین بازی‌های کلمه‌ای</b>\n\n"
+        f"👋 سلام {_safe_name(user)} عزیز!\n\n"
+        "به دنیای واژه‌ها و معماهای فارسی خوش اومدی.\n"
+        "🟩 وردل رو از همین منو تک‌نفره بازی کن و رتبه‌ات رو ببین.\n\n"
+        "👥 برای رقابت گروهی، ربات رو به گروه اضافه کن و /play بزن.\n\n"
+        "👇 از دکمه‌های زیر شروع کن."
     )
 
 
@@ -174,11 +175,11 @@ async def handle_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         old_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
         and new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
     ):
-        bot_name = result.new_chat_member.user.first_name or "بازی حدس کلمه"
         welcome_text = (
-            f"🎮 <b>{_escape_html(bot_name)}</b> به گروه اضافه شد!\n\n"
-            "📖 برای شروع بازی <b>/play</b> بزنید\n"
-            "📖 برای راهنما <b>/help</b> بزنید"
+            "🎮 <b>واژه‌لند</b> به گروه خوش اومد!\n\n"
+            "🟩 وردل، حدس کلمه، بلیتز و معما آماده‌ان.\n"
+            "▶️ شروع رقابت گروهی با /play\n"
+            "📖 راهنمای بازی با /help"
         )
         try:
             await chat.send_message(text=welcome_text, parse_mode=PARSE)
@@ -187,6 +188,23 @@ async def handle_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 
 
 # ── Commands ──────────────────────────────────────────────
+
+def _game_help_text() -> str:
+    return (
+        "📖 <b>راهنمای واژه‌لند</b>\n\n"
+        "🟩 <b>وردل</b> · کلمه مخفی رو با کمک دایره‌های رنگی پیدا کن.\n"
+        "🎮 <b>عادی</b> · حروف به‌هم‌ریخته رو مرتب کن.\n"
+        f"⚡ <b>بلیتز</b> · چالش سرعت با امتیاز {config.BLITZ_MULTIPLIER} برابر.\n"
+        f"🕵️ <b>استتار</b> · از روی معما جواب بده و امتیاز {config.STEALTH_MULTIPLIER} برابر بگیر.\n\n"
+        "🎯 <b>دستورها</b>\n"
+        "/play – شروع بازی گروهی\n"
+        "/wordle – وردل تک‌نفره یا چندنفره\n"
+        "/done – پایان بازی توسط سازنده\n"
+        "/rank – رتبه و امتیاز شما\n"
+        "/top – جدول جهانی\n"
+        "/grouptop – جدول گروه\n"
+        "/help – راهنمای بازی"
+    )
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _is_group(update) and ctx.args == ["wordle"]:
@@ -308,23 +326,7 @@ async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "📖 <b>راهنمای بازی</b>\n\n"
-        "🎯 <b>حالت‌های بازی:</b>\n"
-        "• 🎮 <b>عادی:</b> حروف به‌هم‌ریخته را حدس بزنید\n"
-        "• ⚡ <b>بلیتز:</b> ۱۰ ثانیه | 3x امتیاز\n"
-        "• 🕵️ <b>استتار:</b> معما | 2x امتیاز\n"
-        "• 🟩 <b>وردل:</b> شش حدس برای پیدا کردن کلمه مخفی\n"
-        "👤 <b>دستورات گروه:</b>\n"
-        "  /play – شروع بازی\n"
-        "  /wordle – وردل گروهی یا تک‌نفره\n"
-        "  /done – پایان بازی\n"
-        "  /rank – رتبه شما\n"
-        "  /top – جدول امتیازات\n"
-        "  /grouptop – جدول امتیازات گروه\n"
-        "  /help – راهنما"
-    )
-    await update.message.reply_text(text, parse_mode=PARSE)
+    await update.message.reply_text(_game_help_text(), parse_mode=PARSE)
 
 
 
@@ -505,14 +507,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         return
 
     if data == "pm_help":
-        text = (
-            "📖 <b>راهنمای بازی</b>\n\n"
-            "🎯 حروف به‌هم‌ریخته را حدس بزنید!\n\n"
-            "🎮 عادی: حالت معمولی بازی\n"
-            "⚡ بلیتز: ۱۰ ثانیه | 3x\n"
-            "🕵️ استتار: معما | 2x\n"
-            "برای شروع، ربات را به گروه اضافه کنید و /play بزنید."
-        )
+        text = _game_help_text()
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
         try: await _edit_status(query, text, kb)
         except Exception: pass

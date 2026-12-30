@@ -31,6 +31,7 @@ class ContentTests(unittest.TestCase):
 
     def test_html_escapes_user_text(self):
         self.assertIn("&lt;", welcome_html("<name>"))
+        self.assertIn("واژه‌لند", welcome_html("<name>"))
         q = SimpleNamespace(is_stealth=True, description="<example>", timeout=30)
         html = question_rich_html(q, 1, 10, "easy")
         self.assertIn("<h2>", html)
