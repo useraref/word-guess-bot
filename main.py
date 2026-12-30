@@ -122,6 +122,7 @@ async def post_init(app: Application) -> None:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
         group_commands = [
             BotCommand("play", "شروع بازی"),
+            BotCommand("wordle", "وردل فارسی"),
             BotCommand("done", "پایان بازی"),
             BotCommand("rank", "رتبه شما"),
             BotCommand("top", "جدول امتیازات"),
@@ -130,6 +131,8 @@ async def post_init(app: Application) -> None:
         ]
         private_commands = [
             BotCommand("start", "شروع"),
+            BotCommand("wordle", "وردل تک‌نفره"),
+            BotCommand("done", "پایان بازی"),
         ]
         await app.bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats())

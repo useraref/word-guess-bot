@@ -69,6 +69,8 @@ async def edit_rich_card(bot, chat_id: int, message_id: int, html: str, keyboard
         })
         return True
     except (BadRequest, EndPointNotFound) as exc:
+        if isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower():
+            return True
         logger.warning("Rich edit unavailable, using standard layout: %s", exc)
         return False
 

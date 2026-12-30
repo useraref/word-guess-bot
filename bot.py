@@ -29,6 +29,7 @@ from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_htm
 import database as db
 from game_engine import engine, GamePhase
 from partner_mode import partner
+from wordle_game import wordle
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,7 @@ def _private_main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 رتبه من", callback_data="pm_rank", style="primary"),
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top", style="success"),
         ],
+        [InlineKeyboardButton("🟩 وردل تک‌نفره", callback_data="wdl:solo", style="success")],
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -143,6 +145,7 @@ def _mode_keyboard(prefix: str = "pick") -> InlineKeyboardMarkup:
         [InlineKeyboardButton("⚡ بلیتز برق (3x)", callback_data=f"{prefix}_mode_blitz", style="danger")],
         [InlineKeyboardButton("🕵️ استتار (2x)", callback_data=f"{prefix}_mode_stealth")],
         [InlineKeyboardButton("🤝 شریک (بازی گروهی)", callback_data=f"{prefix}_mode_partner", style="success")],
+        [InlineKeyboardButton("🟩 وردل گروهی", callback_data="wdl:open", style="primary")],
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -200,6 +203,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if wordle.is_active(update.effective_chat.id):
+        return
     if not _is_group(update):
         bot_username = ctx.bot.username
         add_url = f"https://t.me/{bot_username}?startgroup=true"
@@ -226,6 +231,9 @@ async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat_id = update.effective_chat.id
+    if wordle.is_active(chat_id):
+        await wordle.stop(ctx.bot, chat_id, user.id)
+        return
 
     if partner.is_active(chat_id):
         ok, msg = await partner.stop(chat_id, user.id)
@@ -384,6 +392,9 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     data = query.data
     user = query.from_user
+    if update.effective_chat and wordle.is_active(update.effective_chat.id):
+        await query.answer("وردل در حال اجراست.")
+        return
     logger.info(f"Callback: data={data}, user={user.id}")
 
     # Partner mode callbacks answer themselves.
@@ -675,6 +686,39 @@ async def cmd_grouptop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ── Setup ─────────────────────────────────────────────────
 
+async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    chat, user = update.effective_chat, update.effective_user
+    if not chat or not user or chat.type not in ("private", "group", "supergroup"):
+        return
+    if wordle.is_active(chat.id):
+        return
+    if _is_game_running(chat.id) or partner.is_active(chat.id):
+        await update.message.reply_text("بازی دیگری در این گروه فعال است.")
+        return
+    await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), _is_group(update))
+
+
+async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query.data not in ("wdl:open", "wdl:solo"):
+        await wordle.callback(query)
+        return
+    chat, user = update.effective_chat, query.from_user
+    group = _is_group(update)
+    if not chat or not query.message or (query.data == "wdl:solo" and chat.type != "private"):
+        await query.answer("این گزینه در دسترس نیست.")
+        return
+    if wordle.is_active(chat.id) or _is_game_running(chat.id) or partner.is_active(chat.id):
+        await query.answer("بازی دیگری فعال است.")
+        return
+    session = engine.sessions.get(chat.id)
+    if group and session and session.keyboard_owner and session.keyboard_owner != user.id:
+        await query.answer("فقط سازنده منو می‌تواند شروع کند.")
+        return
+    await query.answer()
+    await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), group, query.message.message_id)
+
+
 def setup_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("play", cmd_play))
@@ -683,6 +727,8 @@ def setup_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("grouptop", cmd_grouptop))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("wordle", cmd_wordle))
     app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(wordle_callback, pattern=r"^wdl:"))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
