@@ -48,6 +48,15 @@ def welcome_html(name: str) -> str:
     )
 
 
+def wordle_mode_html() -> str:
+    return (
+        "<h2>🟩 وردل</h2><hr/>"
+        "<p><b>تک‌نفره</b> · خودتان کلمه را در شش حدس پیدا کنید.</p>"
+        "<p><b>چندنفره</b> · با ۲ تا ۶ نفر و نوبت‌های چرخشی بازی کنید.</p>"
+        "<footer>حالت بازی را انتخاب کنید.</footer>"
+    )
+
+
 def difficulty_html(mode: str) -> str:
     labels = {"normal": "عادی", "blitz": "بلیتز", "stealth": "استتار"}
     return (

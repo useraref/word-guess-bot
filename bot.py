@@ -25,7 +25,7 @@ from telegram.ext import (
 from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
-from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html
+from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html, wordle_mode_html
 import database as db
 from game_engine import engine, GamePhase
 from wordle_game import wordle
@@ -189,6 +189,9 @@ async def handle_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 # ── Commands ──────────────────────────────────────────────
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if _is_group(update) and ctx.args == ["wordle"]:
+        await cmd_wordle(update, ctx)
+        return
     user = update.effective_user
     await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
     if await send_rich_card(ctx.bot, update.effective_chat.id,
@@ -607,6 +610,27 @@ async def cmd_grouptop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ── Setup ─────────────────────────────────────────────────
 
+def _wordle_modes_keyboard(uid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👤 تک‌نفره", callback_data=f"wdl:mode:{uid}:solo", style="primary")],
+        [InlineKeyboardButton("👥 چندنفره", callback_data=f"wdl:mode:{uid}:multi", style="success")],
+    ])
+
+
+WORDLE_MODE_TEXT = "🟩 <b>وردل</b>\n\nحالت تک‌نفره یا چندنفره را انتخاب کنید."
+
+
+async def _show_wordle_modes(bot, chat_id: int, uid: int, message_id: int = 0) -> None:
+    keyboard = _wordle_modes_keyboard(uid)
+    if message_id:
+        if await edit_rich_card(bot, chat_id, message_id, wordle_mode_html(), keyboard):
+            return
+        await bot.edit_message_text(WORDLE_MODE_TEXT, chat_id=chat_id, message_id=message_id,
+                                    parse_mode=PARSE, reply_markup=keyboard)
+    elif await send_rich_card(bot, chat_id, wordle_mode_html(), keyboard) is None:
+        await bot.send_message(chat_id, WORDLE_MODE_TEXT, parse_mode=PARSE, reply_markup=keyboard)
+
+
 async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat, user = update.effective_chat, update.effective_user
     if not chat or not user or chat.type not in ("private", "group", "supergroup"):
@@ -616,28 +640,50 @@ async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _is_game_running(chat.id):
         await update.message.reply_text("بازی دیگری در این گروه فعال است.")
         return
-    await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), _is_group(update))
+    await _show_wordle_modes(ctx.bot, chat.id, user.id)
 
 
 async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if query.data not in ("wdl:open", "wdl:solo"):
+    data = query.data or ""
+    menu_action = data in ("wdl:open", "wdl:solo") or data.startswith(("wdl:menu:", "wdl:mode:"))
+    if not menu_action:
         await wordle.callback(query)
         return
     chat, user = update.effective_chat, query.from_user
     group = _is_group(update)
-    if not chat or not query.message or (query.data == "wdl:solo" and chat.type != "private"):
+    if not chat or not query.message or chat.type not in ("private", "group", "supergroup"):
         await query.answer("این گزینه در دسترس نیست.")
         return
     if wordle.is_active(chat.id) or _is_game_running(chat.id):
         await query.answer("بازی دیگری فعال است.")
         return
-    session = engine.sessions.get(chat.id)
-    if group and session and session.keyboard_owner and session.keyboard_owner != user.id:
-        await query.answer("فقط سازنده منو می‌تواند شروع کند.")
-        return
+    parts = data.split(":")
+    if data.startswith(("wdl:menu:", "wdl:mode:")):
+        if len(parts) not in (3, 4) or parts[2] != str(user.id):
+            await query.answer("این منو برای بازیکن دیگری است.")
+            return
+    elif group:
+        session = engine.sessions.get(chat.id)
+        if session and session.phase == GamePhase.IDLE and session.keyboard_owner and session.keyboard_owner != user.id:
+            await query.answer("فقط سازنده منو می‌تواند شروع کند.")
+            return
     await query.answer()
-    await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), group, query.message.message_id)
+    mid = query.message.message_id
+    if data in ("wdl:open", "wdl:solo") or data.startswith("wdl:menu:"):
+        await _show_wordle_modes(ctx.bot, chat.id, user.id, mid)
+        return
+    if len(parts) != 4 or parts[3] not in ("solo", "multi"):
+        return
+    if parts[3] == "multi" and not group:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ انتخاب گروه", url=f"https://t.me/{ctx.bot.username}?startgroup=wordle", style="primary")],
+            [InlineKeyboardButton("🔙 بازگشت", callback_data=f"wdl:menu:{user.id}")],
+        ])
+        text = "👥 <b>وردل چندنفره</b>\n\nیک گروه انتخاب کنید تا منوی وردل در آن باز شود."
+        await _edit_status(query, text, keyboard)
+        return
+    await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), parts[3] == "multi", mid)
 
 
 def setup_handlers(app: Application) -> None:
