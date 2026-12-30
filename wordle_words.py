@@ -2,6 +2,7 @@
 
 from word_db import normalise_word
 from word_content import BY_WORD
+from persian_lexicon import load_words
 
 EXTRA = """
 آبشار آتش آسمان آفتاب آینه آلاله آچار آرد آلو آهو
@@ -45,10 +46,16 @@ EXTRA = """
 
 ALPHABET = tuple("آابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی")
 LETTER_SET = frozenset(ALPHABET)
-WORDS = frozenset(
-    normalise_word(w) for w in (*BY_WORD.keys(), *EXTRA)
+_CURATED = frozenset(
+    normalise_word(w) for w in (*BY_WORD.keys(), *EXTRA, "گلاب")
     if not any(ch.isspace() for ch in w)
     and 3 <= len(normalise_word(w)) <= 7 and set(normalise_word(w)) <= LETTER_SET
 )
-SOLO_TARGETS = tuple(sorted(w for w in WORDS if len(w) in (3, 4, 5)))
-GROUP_TARGETS = tuple(sorted(w for w in WORDS if len(w) in (6, 7)))
+WORDS = _CURATED | frozenset(
+    w for name in ("common", "dehkhoda", "upc") for w in load_words(name)
+    if 3 <= len(w) <= 7 and set(w) <= LETTER_SET
+)
+# Use familiar words as answers, while accepting the larger dictionary for guesses.
+_TARGETS = _CURATED | load_words("common")
+SOLO_TARGETS = tuple(sorted(w for w in _TARGETS if 3 <= len(w) <= 5))
+GROUP_TARGETS = tuple(sorted(w for w in _TARGETS if 6 <= len(w) <= 7))

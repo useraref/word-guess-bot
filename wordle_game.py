@@ -14,6 +14,7 @@ from telegram.error import BadRequest, TelegramError
 from game_ui import send_rich_card, edit_rich_card, status_html
 from word_db import normalise_word
 from wordle_words import ALPHABET, WORDS, SOLO_TARGETS, GROUP_TARGETS
+from recent_words import RecentWords
 
 MAX_GUESSES = 6
 MIN_PLAYERS = 2
@@ -53,6 +54,7 @@ class WordleGame:
     target: str = ""
     guesses: list = field(default_factory=list)
     draft: str = ""
+    invalid_draft: bool = False
     draft_task: asyncio.Task | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -78,16 +80,21 @@ class WordleGame:
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
         lines = [f"🟩 <b>{title}</b>", f"🔤 {len(self.target)} حرف · حدس {len(self.guesses)}/{MAX_GUESSES}", ""]
         for uid, word, result in self.guesses:
-            tiles = " ".join(TILES[cell] for cell in result)
+            tiles = " · ".join(f"{TILES[cell]} <b>{escape(letter)}</b>"
+                               for letter, cell in zip(word, result))
             who = f" · {self.mention(uid)}" if self.group else ""
-            lines.append(f"<code>{escape(word)}</code> {tiles}{who}")
+            lines.append(f"\u200f{tiles}{who}")
         if self.phase == "play":
-            for _ in range(MAX_GUESSES - len(self.guesses)):
+            if self.invalid_draft:
+                lines.append(" ".join("🟥" for _ in self.target))
+            for _ in range(MAX_GUESSES - len(self.guesses) - int(self.invalid_draft)):
                 lines.append(" ".join("⬜" for _ in self.target))
             lines.append("")
             if self.group:
                 lines.append(f"👉 نوبت {self.mention(self.turn)}")
             lines.append(f"✍️ کلمه فعلی · <code>{escape(self.draft) or '…'}</code>")
+            if self.invalid_draft:
+                lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
             lines.append("🟩 جای درست · 🟨 جای دیگر · ⬛ در کلمه نیست")
         elif self.phase == "stopped":
@@ -122,13 +129,18 @@ class WordleGame:
 class WordleManager:
     def __init__(self):
         self.games: dict[int, WordleGame] = {}
+        self.recent = RecentWords()
         self.open_lock = asyncio.Lock()
 
     def is_active(self, chat_id: int) -> bool:
         return chat_id in self.games
 
     def _start(self, game: WordleGame):
-        game.target = random.choice(GROUP_TARGETS if game.group else SOLO_TARGETS)
+        pool = GROUP_TARGETS if game.group else SOLO_TARGETS
+        recent = self.recent.get(game.chat_id)
+        fresh = [word for word in pool if word not in recent]
+        game.target = random.choice(fresh or pool)
+        self.recent.remember(game.chat_id, game.target)
         game.phase = "play"
 
     async def open(self, bot, chat_id: int, uid: int, name: str, group: bool,
@@ -241,22 +253,26 @@ class WordleManager:
                     if index >= len(ALPHABET):
                         note = "حرف نامعتبر است."
                     elif len(game.draft) < len(game.target):
+                        game.invalid_draft = False
                         game.draft += ALPHABET[index]
                     else:
                         note = "کلمه کامل است."
                 elif action == "back":
+                    game.invalid_draft = False
                     game.draft = game.draft[:-1]
                 elif action == "clear":
+                    game.invalid_draft = False
                     game.draft = ""
                 elif action == "submit":
                     word = normalise_word(game.draft)
                     if len(word) != len(game.target):
                         note = "تعداد حروف کامل نیست."
                     elif word not in WORDS:
-                        note = "این واژه در واژه‌نامه بازی نیست."
+                        game.invalid_draft = True
                     elif any(previous == word for _, previous, _ in game.guesses):
                         note = "این کلمه قبلاً ثبت شده است."
                     else:
+                        game.invalid_draft = False
                         game.guesses.append((uid, word, evaluate(game.target, word)))
                         game.draft = ""
                         if word == game.target or len(game.guesses) >= MAX_GUESSES:

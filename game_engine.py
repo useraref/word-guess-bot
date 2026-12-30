@@ -30,6 +30,7 @@ from config import (
     STEALTH_MULTIPLIER,
 )
 from word_db import get_word, get_stealth_word, get_clue, verify_guess, Difficulty
+from recent_words import RecentWords
 from game_ui import question_rich_html
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,7 @@ class GameSession:
 class GameEngine:
     def __init__(self) -> None:
         self.sessions = {}
+        self.recent = RecentWords()
         self.on_update = None
         self.on_question = None
         self.on_game_end = None
@@ -233,16 +235,18 @@ class GameEngine:
         is_stealth = session.mode == GameMode.STEALTH
         timeout = self._get_timeout(session)
 
+        recent = self.recent.get(chat_id)
         if is_stealth:
             original, description, difficulty = get_stealth_word(
-                session.difficulty, exclude=session.used_words
+                session.difficulty, exclude=session.used_words, recent=recent
             )
             scrambled = ""
         else:
             original, scrambled, difficulty = get_word(
-                session.difficulty, exclude=session.used_words
+                session.difficulty, exclude=session.used_words, recent=recent
             )
         session.used_words.add(original)
+        self.recent.remember(chat_id, original)
 
         question = Question(
             question_number=session.question_number,

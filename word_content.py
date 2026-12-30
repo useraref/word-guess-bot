@@ -34,4 +34,24 @@ CONTENT = {
     "hard": HARD,
 }
 
+from extra_riddles import MEDIUM as EXTRA_MEDIUM, WORDPLAY, LOGIC, HARD as EXTRA_HARD
+from puzzle_riddles import WORD_PUZZLES, REASONING, DOUBLE_MEANING
+
+# Reassign straightforward clues and factual definitions to a suitable level.
+hard_words = {"سکوت", "اسم", "نخود", "سرکه", "آلاله", "پارکور", "فارسی"}
+easy_words = {"خواب", "پژواک", "دستکش", "نامه", "تقویم", "گلاب"}
+old_hard = CONTENT["hard"]
+CONTENT["hard"] = []
+for entry in old_hard:
+    destination = "hard" if entry[0] in hard_words else "easy" if entry[0] in easy_words else "medium"
+    CONTENT[destination].append(entry)
+
+seen = {entry[0] for entries in CONTENT.values() for entry in entries}
+for level, entries in (("medium", EXTRA_MEDIUM + WORD_PUZZLES + LOGIC + EXTRA_HARD + REASONING[7:]),
+                       ("hard", WORDPLAY + REASONING[:7] + DOUBLE_MEANING)):
+    for entry in entries:
+        if entry[0] not in seen:
+            CONTENT[level].append(entry)
+            seen.add(entry[0])
+
 BY_WORD = {entry[0]: entry for entries in CONTENT.values() for entry in entries}

@@ -6,6 +6,7 @@ from functools import lru_cache
 from enum import Enum
 
 from word_content import CONTENT, BY_WORD
+from persian_lexicon import load_words
 
 
 class Difficulty(str, Enum):
@@ -84,26 +85,52 @@ def scramble(word: str, *, rng: random.Random | None = None) -> str:
     return " • ".join(chars)
 
 
-def _choose(difficulty: Difficulty | None, exclude: set[str] | None):
+def _choose(difficulty: Difficulty | None, exclude: set[str] | None, recent=None):
     pool = [(entry, d) for d in Difficulty if difficulty is None or d == difficulty
             for entry in CONTENT[d.value]]
     fresh = [(entry, d) for entry, d in pool if entry[0] not in (exclude or set())]
-    return random.choice(fresh or pool)
+    unseen = [(entry, d) for entry, d in fresh if entry[0] not in (recent or ())]
+    return random.choice(unseen or fresh or pool)
 
 
-def get_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None):
-    entry, level = _choose(difficulty, exclude)
-    return entry[0], scramble(entry[0]), level
+def get_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None):
+    level = difficulty or random.choice(tuple(Difficulty))
+    common = _scramble_pool(level, False)
+    extended = _scramble_pool(level, True)
+    use_extended = level != Difficulty.EASY and random.random() < (0.3 if level == Difficulty.HARD else 0.15)
+    pool = extended if use_extended and extended else common
+    fresh = [word for word in pool if word not in (exclude or ()) and word not in (recent or ())]
+    if not fresh:
+        fresh = [word for word in common if word not in (exclude or ()) and word not in (recent or ())]
+    if not fresh:
+        fresh = [word for word in pool if word not in (exclude or ())]
+    word = random.choice(fresh or pool)
+    return word, scramble(word), level
 
 
-def get_stealth_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None):
-    entry, level = _choose(difficulty, exclude)
+@lru_cache(maxsize=6)
+def _scramble_pool(level: Difficulty, extended: bool) -> tuple[str, ...]:
+    low, high = {Difficulty.EASY: (3, 4), Difficulty.MEDIUM: (5, 6),
+                 Difficulty.HARD: (7, 9)}[level]
+    words = load_words("upc") if extended else (
+        load_words("common") | frozenset(normalise_word(w) for w in BY_WORD
+                                          if not any(ch.isspace() for ch in w)))
+    return tuple(sorted(w for w in words if low <= len(w) <= high and len(set(w)) > 1))
+
+
+def get_stealth_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None):
+    entry, level = _choose(difficulty, exclude, recent)
     return entry[0], entry[3], level
 
 
 def get_clue(word: str, number: int = 0) -> str | None:
     entry = BY_WORD.get(word)
-    return entry[1 + min(max(number, 0), 1)] if entry else None
+    if entry:
+        return entry[1 + min(max(number, 0), 1)]
+    letters = normalise_word(word)
+    if not letters:
+        return None
+    return f"کلمه با «{letters[0]}» شروع می‌شود و {len(letters)} حرف دارد."
 
 
 CATEGORIES = {
