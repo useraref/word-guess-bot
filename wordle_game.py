@@ -181,6 +181,7 @@ class WordleGame:
             return Button(label, callback_data=f"wdl:{self.token}:{action}", style=style)
 
         score_buttons = [button("📊 جدول کامل", "scores"), button("👤 امتیاز من", "mine")]
+        private_score = [button("👤 امتیاز من", "mine")]
         if self.score_page is not None:
             page = min(self.score_pages - 1, max(0, self.score_page))
             rows = []
@@ -207,7 +208,7 @@ class WordleGame:
             rows.append([button("⏹ پایان بازی", "finish", "danger")])
             return Keyboard(rows)
         if self.phase == "between":
-            return Keyboard([[button("▶️ دور بعد", "next", "success")], score_buttons,
+            return Keyboard([[button("▶️ دور بعد", "next", "success")], private_score,
                              [button("⏹ پایان بازی", "finish", "danger")]])
         if self.phase in ("end", "stopped") and self.target:
             return Keyboard([score_buttons])
@@ -218,7 +219,7 @@ class WordleGame:
                 for start in range(0, len(ALPHABET), 7)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),
                      button("✅ ثبت کلمه", "submit", "success")])
-        rows.append(score_buttons)
+        rows.append(private_score)
         rows.append([button("⏹ پایان بازی", "finish", "danger")])
         return Keyboard(rows)
 
@@ -409,6 +410,9 @@ class WordleManager:
             return
         uid, action = query.from_user.id, parts[2]
         async with game.lock:
+            if action in ("scores", "prev", "nextpage") and game.phase not in ("end", "stopped"):
+                await query.answer("جدول کامل پس از پایان بازی در دسترس است.", show_alert=True)
+                return
             if action in ("scores", "mine", "prev", "nextpage", "backscore") and game.phase not in ("lobby", "setup"):
                 await self._score_action(query, game, action)
                 return
