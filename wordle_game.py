@@ -132,7 +132,10 @@ class WordleGame:
             return "\n".join(lines)
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
         lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}",
-                 f"🔤 {len(self.target)} حرف", ""]
+                 f"🔤 {len(self.target)} حرف"]
+        if self.phase == "play":
+            lines.append(f"🎯 فرصت حدس باقی‌مانده {MAX_GUESSES - len(self.guesses)} از {MAX_GUESSES}")
+        lines.append("")
         for uid, word, result in self.guesses:
             circles = "".join(TILES[cell] for cell in result)
             lines.append(f"\u200f<b>{escape(word)}</b>  {circles}")
