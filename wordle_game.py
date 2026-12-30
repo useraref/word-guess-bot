@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import random
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from html import escape
 from uuid import uuid4
@@ -24,6 +24,7 @@ MAX_ROUNDS = 10
 GREEN_POINTS = 10
 YELLOW_POINTS = 5
 SOLVE_BONUS = 50
+SCORE_PAGE_SIZE = 5
 TILES = {"correct": "🟩", "present": "🟨", "absent": "⬛"}
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ class WordleGame:
     round_number: int = 1
     scores: dict[int, int] = field(default_factory=dict)
     last_result: str = ""
+    score_page: int | None = None
     draft: str = ""
     invalid_draft: bool = False
     draft_task: asyncio.Task | None = None
@@ -81,20 +83,40 @@ class WordleGame:
     def mention(self, uid: int) -> str:
         return f'<a href="tg://user?id={uid}">{escape(self.players[uid])}</a>'
 
-    def standings(self) -> list[str]:
+    def ranked_scores(self) -> list[tuple[int, int, int]]:
         ordered = sorted(self.players, key=lambda uid: -self.scores.get(uid, 0))
-        lines = []
+        rows = []
         previous = None
         rank = 0
         for position, uid in enumerate(ordered, 1):
             score = self.scores.get(uid, 0)
             if score != previous:
                 rank = position
-            lines.append(f"{rank}. {self.mention(uid)} · {score} امتیاز")
+            rows.append((rank, uid, score))
             previous = score
-        return lines
+        return rows
+
+    def standings(self, *, top: int | None = None, page: int = 0) -> list[str]:
+        rows = self.ranked_scores()
+        if top is not None:
+            rows = rows[:top]
+        else:
+            start = page * SCORE_PAGE_SIZE
+            rows = rows[start:start + SCORE_PAGE_SIZE]
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        return [f"{medals.get(rank, str(rank) + '.')} {self.mention(uid)} · {score} امتیاز"
+                for rank, uid, score in rows]
+
+    @property
+    def score_pages(self) -> int:
+        return max(1, (len(self.players) + SCORE_PAGE_SIZE - 1) // SCORE_PAGE_SIZE)
 
     def render(self) -> str:
+        if self.score_page is not None:
+            page = min(self.score_pages - 1, max(0, self.score_page))
+            return "\n".join(["🏆 <b>جدول کامل امتیازات</b>", "",
+                              *self.standings(page=page), "",
+                              f"📄 صفحه {page + 1} از {self.score_pages}"])
         if self.phase == "stopped" and not self.target:
             return "🟩 <b>وردل</b>\n⏹ بازی متوقف شد."
         if self.phase in ("lobby", "setup"):
@@ -130,10 +152,10 @@ class WordleGame:
                 lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
             lines.append("🟩 جای درست · 🟨 جای دیگر · ⬛ در کلمه نیست")
-            lines.extend(["", "🏅 <b>امتیاز تا این لحظه</b>", *self.standings()])
+            lines.extend(["", "🏅 <b>سه نفر برتر</b>", *self.standings(top=3)])
         elif self.phase == "between":
             lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(self.target)}</b>",
-                          "", "🏅 <b>جدول امتیازات</b>", *self.standings(),
+                          "", "🏅 <b>سه نفر برتر</b>", *self.standings(top=3),
                           "برای ادامه، دور بعد را شروع کنید."])
         elif self.phase == "stopped":
             lines.extend(["", "⏹ بازی متوقف شد."])
@@ -145,13 +167,26 @@ class WordleGame:
                           f"🔐 پاسخ · <b>{escape(self.target)}</b>"])
             if won and self.group:
                 lines.append(f"🎉 حدس آخر · {self.mention(self.guesses[-1][0])}")
-            lines.extend(["", "🏆 <b>رتبه‌بندی نهایی</b>", *self.standings()])
+            lines.extend(["", "🏆 <b>سه نفر برتر نهایی</b>", *self.standings(top=3)])
         return "\n".join(lines)
 
     def keyboard(self) -> Keyboard | None:
         def button(label, action, style=None):
             return Button(label, callback_data=f"wdl:{self.token}:{action}", style=style)
 
+        score_buttons = [button("📊 جدول کامل", "scores"), button("👤 امتیاز من", "mine")]
+        if self.score_page is not None:
+            page = min(self.score_pages - 1, max(0, self.score_page))
+            rows = []
+            navigation = []
+            if page > 0:
+                navigation.append(button("◀️ قبلی", "prev"))
+            if page + 1 < self.score_pages:
+                navigation.append(button("بعدی ▶️", "nextpage"))
+            if navigation:
+                rows.append(navigation)
+            rows.append([button("🔙 بازگشت", "backscore"), button("👤 امتیاز من", "mine")])
+            return Keyboard(rows)
         if self.phase in ("lobby", "setup"):
             rows = []
             if self.group:
@@ -162,7 +197,9 @@ class WordleGame:
             rows.append([button("▶️ شروع بازی", "start", "success")])
             return Keyboard(rows)
         if self.phase == "between":
-            return Keyboard([[button("▶️ دور بعد", "next", "success")]])
+            return Keyboard([[button("▶️ دور بعد", "next", "success")], score_buttons])
+        if self.phase in ("end", "stopped") and self.target:
+            return Keyboard([score_buttons])
         if self.phase != "play":
             return None
         rows = [[button(letter, f"l{index}") for index, letter in
@@ -170,14 +207,45 @@ class WordleGame:
                 for start in range(0, len(ALPHABET), 7)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),
                      button("✅ ثبت کلمه", "submit", "success")])
+        rows.append(score_buttons)
         return Keyboard(rows)
 
 
 class WordleManager:
     def __init__(self):
         self.games: dict[int, WordleGame] = {}
+        self.results: OrderedDict[str, WordleGame] = OrderedDict()
         self.recent = RecentWords()
         self.open_lock = asyncio.Lock()
+
+    def _remember_result(self, game: WordleGame):
+        self.results[game.token] = game
+        self.results.move_to_end(game.token)
+        if len(self.results) > 256:
+            self.results.popitem(last=False)
+
+    async def _score_action(self, query, game: WordleGame, action: str):
+        if action == "mine":
+            row = next(((rank, score) for rank, uid, score in game.ranked_scores()
+                        if uid == query.from_user.id), None)
+            if row is None:
+                await query.answer("شما در این بازی شرکت نکرده‌اید.", show_alert=True)
+            else:
+                rank, score = row
+                await query.answer(f"رتبه شما: {rank}\nامتیاز شما: {score}", show_alert=True)
+            return
+        if action == "scores":
+            game.score_page = 0
+        elif action == "backscore":
+            game.score_page = None
+        elif game.score_page is not None:
+            change = 1 if action == "nextpage" else -1
+            game.score_page = min(game.score_pages - 1, max(0, game.score_page + change))
+        else:
+            await query.answer("جدول باز نیست.")
+            return
+        await query.answer()
+        await self._edit(query.get_bot(), game)
 
     def is_active(self, chat_id: int) -> bool:
         return chat_id in self.games
@@ -271,15 +339,26 @@ class WordleManager:
         if not message:
             await query.answer("پیام بازی پیدا نشد.")
             return
-        game = self.games.get(message.chat.id)
         parts = (query.data or "").split(":")
-        if not game or len(parts) != 3 or parts[1] != game.token or message.message_id != game.message_id:
+        if len(parts) != 3:
+            await query.answer("این بازی دیگر فعال نیست.")
+            return
+        game = self.games.get(message.chat.id)
+        if not game or parts[1] != game.token:
+            game = self.results.get(parts[1])
+        if not game or game.chat_id != message.chat.id or message.message_id != game.message_id:
             await query.answer("این بازی دیگر فعال نیست.")
             return
         uid, action = query.from_user.id, parts[2]
         async with game.lock:
+            if action in ("scores", "mine", "prev", "nextpage", "backscore") and game.phase not in ("lobby", "setup"):
+                await self._score_action(query, game, action)
+                return
             if self.games.get(game.chat_id) is not game:
                 await query.answer("بازی پایان یافته است.")
+                return
+            if game.score_page is not None:
+                await query.answer("برای ادامه بازی به صفحه بازی بازگردید.")
                 return
             note = ""
             if game.phase in ("lobby", "setup"):
@@ -368,6 +447,7 @@ class WordleManager:
                     self._cancel_draft_edit(game)
                     await self._edit(query.get_bot(), game)
             if game.phase == "end":
+                self._remember_result(game)
                 self.games.pop(game.chat_id, None)
 
     async def stop(self, bot, chat_id: int, uid: int) -> bool:
@@ -376,8 +456,11 @@ class WordleManager:
             return False
         async with game.lock:
             self._cancel_draft_edit(game)
+            game.score_page = None
             game.phase = "stopped"
             await self._edit(bot, game)
+            if game.target:
+                self._remember_result(game)
             self.games.pop(chat_id, None)
         return True
 
