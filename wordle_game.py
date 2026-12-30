@@ -131,7 +131,8 @@ class WordleGame:
                           f"🏆 پاداش کشف کلمه · {SOLVE_BONUS} امتیاز"])
             return "\n".join(lines)
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
-        lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}", ""]
+        lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}",
+                 f"🔤 {len(self.target)} حرف", ""]
         for uid, word, result in self.guesses:
             circles = "".join(TILES[cell] for cell in result)
             lines.append(f"\u200f<b>{escape(word)}</b>  {circles}")

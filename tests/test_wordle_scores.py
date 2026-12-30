@@ -11,6 +11,7 @@ class ScoreTests(unittest.IsolatedAsyncioTestCase):
         game.guesses.append((1, "چرب", evaluate("چتر", "چرب")))
         game.scores[1] = 15
         rendered = game.render()
+        self.assertIn("🔤 3 حرف", rendered)
         self.assertIn("<b>چرب</b>  🟢🟡⚫", rendered)
         self.assertNotIn("+15", rendered)
         self.assertNotIn("سه نفر برتر", rendered)
