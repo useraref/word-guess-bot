@@ -89,6 +89,11 @@ async def edit_rich_card(bot, chat_id: int, message_id: int, html: str, keyboard
         return False
 
 
+def hint_line_html(question) -> str:
+    return "\u200f" + " ".join(f"<b>{escape(letter)}</b>" if letter else "—"
+                                for letter in question.hint_slots())
+
+
 def question_rich_html(question, current: int, total: int, level: str) -> str:
     progress = "●" * min(10, round(current / max(1, total) * 10))
     progress += "○" * (10 - len(progress))
@@ -99,9 +104,9 @@ def question_rich_html(question, current: int, total: int, level: str) -> str:
     else:
         tiles = "　•　".join(f"<b>{escape(letter)}</b>"
                               for letter in question.scrambled_word.split(" • "))
-        slots = escape(question.revealed_slots())
+        slots = hint_line_html(question)
         body = (f"<p>🔤 حروف به‌هم‌ریخته</p><blockquote>{tiles}</blockquote>"
-                f"<p>💡 راهنمای جای حروف</p><blockquote>{slots}</blockquote>")
+                f"<p>💡 راهنمای جای حروف</p><p>{slots}</p>")
         instruction = "با این حروف یک کلمه بسازید و در گروه بنویسید."
     return (
         f"<h2>🎯 {title}</h2><p>{progress}</p><hr/>"

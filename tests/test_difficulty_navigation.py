@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import bot
 from arcade_game import ArcadeManager, ArcadeGame, LEVELS
 from game_engine import Question
-from game_ui import question_rich_html
+from game_ui import question_rich_html, hint_line_html
 from wordle_game import WordleGame
 
 
@@ -74,10 +74,18 @@ class HintAndEndTests(unittest.TestCase):
                             fallback_text="🎯 سؤال\n📝 ۵ حرف\n🔤 ا • ن • ب • ا • ر\n📝 ▫️ ▫️ ▫️ ▫️ ▫️\n⏱ ۳۰ ثانیه")
         question.revealed = {0, 2}
         fallback = question.revealed_fallback()
-        self.assertIn("【ب】", fallback)
-        self.assertIn("【ر】", fallback)
+        self.assertIn("ب — ر — —", fallback)
         self.assertTrue(fallback.endswith("⏱ ۳۰ ثانیه"))
         self.assertIn("راهنمای جای حروف", question_rich_html(question, 1, 5, "آسان"))
+        line = hint_line_html(question)
+        self.assertIn("<b>ب</b> — <b>ر</b>", line)
+        self.assertNotIn("<b>ا</b>", line)
+
+    def test_hint_keeps_long_word_positions(self):
+        question = Question(1, "بارانباران", "", "hard", revealed={8})
+        self.assertEqual(len(question.hint_slots()), 10)
+        self.assertEqual(question.hint_slots()[8], "ا")
+        self.assertEqual(hint_line_html(question).count("<b>"), 1)
 
     def test_scrambled_letters_use_theme_aware_text_quote(self):
         question = Question(1, "باران", "ا • ن • ب • ا • ر", "easy")

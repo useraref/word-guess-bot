@@ -102,10 +102,13 @@ class Question:
     revealed: set[int] = field(default_factory=set)
     message_id: int | None = None
     fallback_text: str = ""
-    def revealed_slots(self) -> str:
+    def hint_slots(self) -> list[str | None]:
         from word_db import normalise_word
-        return " ".join(f"【{letter}】" if i in self.revealed else "▫️"
-                        for i, letter in enumerate(normalise_word(self.original_word)))
+        return [letter if i in self.revealed else None
+                for i, letter in enumerate(normalise_word(self.original_word))]
+
+    def revealed_slots(self) -> str:
+        return "\u200f" + " ".join(letter or "—" for letter in self.hint_slots())
 
     def revealed_fallback(self) -> str:
         head, marker, tail = self.fallback_text.rpartition("\n📝 ")
