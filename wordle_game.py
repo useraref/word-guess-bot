@@ -161,6 +161,8 @@ class WordleGame:
                  f"🔤 {len(self.target)} حرف"]
         if self.phase == "play":
             lines.append(f"🎯 فرصت حدس باقی‌مانده {self.max_guesses - len(self.guesses)} از {self.max_guesses}")
+            if self.group:
+                lines.append("👥 " + "، ".join(self.mention(uid) for uid in self.players))
             if self.difficulty == "easy" and self.target in CATEGORY_BY_WORD:
                 lines.append(f"🗂 دسته‌بندی · {escape(CATEGORY_BY_WORD[self.target])}")
         lines.append("")

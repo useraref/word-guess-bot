@@ -8,6 +8,8 @@ Group-only: games run in group chats. Private chat has a small menu.
 from __future__ import annotations
 
 import logging
+import time
+from uuid import uuid4
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -32,6 +34,7 @@ from wordle_game import wordle
 from arcade_game import arcade, LABELS as ARCADE_LABELS, LEVELS as ARCADE_LEVELS
 
 logger = logging.getLogger(__name__)
+normal_lobbies = {}
 
 PARSE = ParseMode.HTML
 
@@ -481,24 +484,18 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             try: await query.answer("⛔ فقط کسی که /play زده می‌تواند.", show_alert=True)
             except Exception: pass
             return
-        await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
-        success, msg = await engine.start_game(chat_id, difficulty=difficulty, started_by=user.id,
-                                               mode=mode, word_length=word_length)
-        if success:
-            mode_icons = {"normal": "🎮", "blitz": "⚡", "stealth": "🕵️"}
-            diff_names = {"easy": "🟢 آسان", "medium": "🟡 متوسط", "hard": "🔴 سخت"}
-            diff_text = diff_names.get(difficulty, "🎲 تصادفی") if difficulty else "🎲 تصادفی"
-            icon = mode_icons.get(mode, "🎮")
-            try:
-                await query.edit_message_text(
-                    text=f"✅ <b>بازی شروع شد!</b>\n{icon} حالت: {diff_text}\n\n⏳ منتظر سؤال اول...",
-                    parse_mode=PARSE,
-                )
-            except Exception as e:
-                logger.error(f"Failed to edit message: {e}")
-        else:
-            try: await query.answer(msg, show_alert=True)
-            except Exception: pass
+        now = time.monotonic()
+        for token, lobby in list(normal_lobbies.items()):
+            if now - lobby["created"] > 120:
+                normal_lobbies.pop(token, None)
+        if len(normal_lobbies) >= 256:
+            normal_lobbies.pop(next(iter(normal_lobbies)))
+        token = uuid4().hex[:12]
+        lobby = {"chat": chat_id, "message": query.message.message_id, "owner": user.id,
+                 "players": {user.id: _display_name(user)}, "mode": mode,
+                 "difficulty": difficulty, "created": now}
+        normal_lobbies[token] = lobby
+        await _show_normal_lobby(query, token, lobby)
         return
 
     # ── Private menu buttons ──
@@ -587,6 +584,8 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         return
     question = session.current_question
     if not question or question.answered_by is not None:
+        return
+    if question.turn_user_id is not None and user.id != question.turn_user_id:
         return
 
     first_attempt = user.id not in question.attempts
@@ -730,6 +729,67 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), parts[3] == "multi", mid)
 
 
+async def _show_normal_lobby(query, token, lobby):
+    players = lobby["players"]
+    names = "، ".join(f'<a href="tg://user?id={uid}">{_escape_html(name)}</a>'
+                      for uid, name in players.items())
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🙋 شرکت", callback_data=f"nl:{token}:join", style="primary"),
+         InlineKeyboardButton("🚪 خروج", callback_data=f"nl:{token}:leave")],
+        [InlineKeyboardButton("▶️ شروع", callback_data=f"nl:{token}:start", style="success"),
+         InlineKeyboardButton("⏹ پایان", callback_data=f"nl:{token}:stop", style="danger")],
+    ])
+    await _edit_status(query, f"👥 <b>اتاق بازی</b> · {len(players)}/۶\n{names}\n\n"
+                       "پس از ورود بازیکنان، سازنده شروع را بزند.", keyboard)
+
+
+async def normal_lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or not query.message:
+        await query.answer("اتاق پیدا نشد.")
+        return
+    _, token, action = parts
+    lobby = normal_lobbies.get(token)
+    if (not lobby or time.monotonic() - lobby["created"] > 120
+            or lobby["chat"] != query.message.chat.id or lobby["message"] != query.message.message_id):
+        normal_lobbies.pop(token, None)
+        await query.answer("زمان اتاق تمام شده است.")
+        return
+    user = query.from_user
+    players = lobby["players"]
+    if action == "join" and user.id not in players and len(players) < 6:
+        players[user.id] = _display_name(user)
+    elif action == "leave" and user.id != lobby["owner"]:
+        players.pop(user.id, None)
+    elif action == "stop" and user.id == lobby["owner"]:
+        normal_lobbies.pop(token, None)
+        await query.answer()
+        await _edit_status(query, "⏹ اتاق بسته شد.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="game:home")]]))
+        return
+    elif action == "start" and user.id == lobby["owner"] and len(players) >= 2:
+        if _is_game_running(lobby["chat"]) or wordle.is_active(lobby["chat"]):
+            await query.answer("بازی دیگری فعال است.")
+            return
+        normal_lobbies.pop(token, None)
+        await query.answer()
+        for uid, name in players.items():
+            await db.get_or_create_player(uid, first_name=name)
+        success, message = await engine.start_game(
+            lobby["chat"], difficulty=lobby["difficulty"], started_by=user.id,
+            mode=lobby["mode"], participants=list(players.items()),
+        )
+        await _edit_status(query, "✅ بازی شروع شد." if success else message, InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="game:home")]]))
+        return
+    else:
+        await query.answer("امکان انجام این کار وجود ندارد.")
+        return
+    await query.answer()
+    await _show_normal_lobby(query, token, lobby)
+
+
 async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     chat, user = update.effective_chat, query.from_user
@@ -809,5 +869,6 @@ def setup_handlers(app: Application) -> None:
     app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(wordle_callback, pattern=r"^wdl:"))
     app.add_handler(CallbackQueryHandler(arcade_callback, pattern=r"^arc:"))
+    app.add_handler(CallbackQueryHandler(normal_lobby_callback, pattern=r"^nl:"))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))

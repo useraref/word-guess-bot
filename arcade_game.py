@@ -17,10 +17,10 @@ SYMBOLS = ("🍎", "🌙", "⭐", "🐱", "🍋", "💎", "🎈", "🌵",
            "🍇", "🐶", "🚀", "🎲", "🍉", "🦊", "🎯", "🌻")
 LABELS = {"reaction": "واکنش سریع", "memory": "حافظه"}
 LEVELS = {
-    "easy": ("آسان", 6, 2.5, 3, 6, 16),
-    "medium": ("متوسط", 8, 1.8, 4, 4.5, 13),
-    "hard": ("سخت", 12, 1.2, 5, 3.5, 10),
-    "expert": ("فوق‌سخت", 16, 0.9, 6, 2.5, 8),
+    "easy": ("آسان", 6, 5, 3, 8, 20),
+    "medium": ("متوسط", 8, 4, 4, 7, 18),
+    "hard": ("سخت", 12, 3.5, 5, 6, 16),
+    "expert": ("فوق‌سخت", 16, 2.8, 6, 5, 14),
 }
 MAX_PLAYERS = 6
 ROUNDS = 5
@@ -38,6 +38,7 @@ class ArcadeGame:
     token: str = field(default_factory=lambda: uuid4().hex[:10])
     phase: str = "lobby"
     round: int = 0
+    turn_index: int = 0
     scores: dict[int, int] = field(default_factory=dict)
     sequence: list[str] = field(default_factory=list)
     choices: list[str] = field(default_factory=list)
@@ -50,6 +51,11 @@ class ArcadeGame:
     def mention(self, uid):
         return f'<a href="tg://user?id={uid}">{escape(self.players[uid])}</a>'
 
+    @property
+    def turn_user(self):
+        order = list(self.players)
+        return order[(self.round - 1 + self.turn_index) % len(order)] if order else None
+
     def render(self):
         lines = [f"🎮 <b>واژه‌لند · {LABELS[self.mode]}</b>",
                  f"📊 {LEVELS[self.difficulty][0]}"]
@@ -59,6 +65,10 @@ class ArcadeGame:
                       f"🔁 {ROUNDS} دور", "برای ورود شرکت را بزنید. شروع با سازنده است."]
         else:
             lines.append(f"🔁 دور {self.round}/{ROUNDS}")
+            if self.group:
+                lines.append("👥 " + "، ".join(self.mention(uid) for uid in self.players))
+                if self.phase not in ("end", "stopped", "between"):
+                    lines.append(f"👉 نوبت {self.mention(self.turn_user)}")
             if self.phase == "wait":
                 lines.append("⏳ آماده باشید، منتظر علامت بمانید.")
             elif self.phase == "reaction":
@@ -67,7 +77,7 @@ class ArcadeGame:
                 lines += ["🧠 ترتیب را به خاطر بسپارید.", "　".join(self.sequence)]
             elif self.phase == "memory":
                 lines += ["🧠 ترتیب نمادها را وارد کنید.", f"✅ تکمیل‌شده {len(self.finished)}/{len(self.players)}"]
-            elif self.phase == "between":
+            elif self.phase in ("between", "between_turn"):
                 lines.append(self.result)
             else:
                 lines += ["🏁 بازی پایان یافت" if self.phase == "end" else "⏹ بازی متوقف شد", self.result]
@@ -172,6 +182,10 @@ class ArcadeManager:
 
     def _begin_round(self, bot, game):
         game.round += 1
+        game.turn_index = 0
+        self._begin_turn(bot, game)
+
+    def _begin_turn(self, bot, game):
         game.progress.clear()
         game.finished.clear()
         game.result = ""
@@ -198,7 +212,22 @@ class ArcadeManager:
         self._later(bot, game, LEVELS[game.difficulty][5], "memory", self._round_timeout)
 
     async def _round_timeout(self, bot, game):
-        await self._finish_round(bot, game, "⏱ زمان دور تمام شد.")
+        await self._finish_turn(bot, game, "⏱ زمان نوبت تمام شد.")
+
+    async def _finish_turn(self, bot, game, result):
+        if game.group and game.turn_index + 1 < len(game.players):
+            self._cancel(game)
+            game.phase = "between_turn"
+            game.result = result
+            game.turn_index += 1
+            self._later(bot, game, 2, "between_turn", self._next_turn)
+            await self._edit(bot, game)
+        else:
+            await self._finish_round(bot, game, result)
+
+    async def _next_turn(self, bot, game):
+        self._begin_turn(bot, game)
+        await self._edit(bot, game)
 
     async def _finish_round(self, bot, game, result):
         self._cancel(game)
@@ -277,7 +306,8 @@ class ArcadeManager:
             elif game.phase in ("reaction", "memory") and action.startswith("s") and action[1:].isdigit():
                 finished_before = len(game.finished)
                 index = int(action[1:])
-                if uid not in game.players or uid in game.finished or index >= len(game.choices):
+                if (uid not in game.players or (game.group and uid != game.turn_user)
+                        or uid in game.finished or index >= len(game.choices)):
                     note, changed = "امکان ثبت پاسخ نیست.", False
                 else:
                     symbol = game.choices[index]
@@ -285,10 +315,14 @@ class ArcadeManager:
                         if symbol == game.sequence[0]:
                             game.scores[uid] = game.scores.get(uid, 0) + 50
                             await query.answer("درست بود! +۵۰")
-                            await self._finish_round(bot, game, f"🏆 {game.mention(uid)} سریع‌تر پاسخ داد.")
+                            await self._finish_turn(bot, game, f"✅ {game.mention(uid)} درست پاسخ داد.")
                             return
                         game.finished.add(uid)
                         note = "پاسخ اشتباه بود."
+                        if game.group:
+                            await query.answer(note)
+                            await self._finish_turn(bot, game, f"❌ پاسخ {game.mention(uid)} نادرست بود.")
+                            return
                     else:
                         pos = game.progress.get(uid, 0)
                         if symbol != game.sequence[pos]:
@@ -301,6 +335,10 @@ class ArcadeManager:
                             if pos + 1 == len(game.sequence):
                                 game.finished.add(uid)
                                 game.scores[uid] += 20
+                    if game.group and uid in game.finished:
+                        await query.answer(note or None)
+                        await self._finish_turn(bot, game, f"✅ نوبت {game.mention(uid)} پایان یافت.")
+                        return
                     if len(game.finished) == len(game.players):
                         await query.answer(note or None)
                         await self._finish_round(bot, game, "✅ دور تمام شد.")
