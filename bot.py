@@ -576,7 +576,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     if not session or session.phase != GamePhase.PLAYING:
         return
     question = session.current_question
-    if not question or question.answered_by is not None:
+    if not question or not question.accepts_guess():
         return
 
     first_attempt = user.id not in question.attempts

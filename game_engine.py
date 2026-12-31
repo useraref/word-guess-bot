@@ -102,6 +102,12 @@ class Question:
     revealed: set[int] = field(default_factory=set)
     message_id: int | None = None
     fallback_text: str = ""
+    deadline: float | None = None
+    closed: bool = False
+
+    def accepts_guess(self) -> bool:
+        return (not self.closed and self.answered_by is None
+                and (self.deadline is None or time.monotonic() < self.deadline))
     def hint_slots(self) -> list[str | None]:
         from word_db import normalise_word
         return [letter if i in self.revealed else None
@@ -328,13 +334,18 @@ class GameEngine:
         elif self.on_update:
             await self.on_update(chat_id, msg)
 
+        # Start the response window once Telegram has delivered the question.
+        question.started_at = time.time()
+        if question.timeout > 0:
+            question.deadline = time.monotonic() + question.timeout
+
         if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
             session.question_task.cancel()
         if session.hint_task and session.hint_task is not asyncio.current_task() and not session.hint_task.done():
             session.hint_task.cancel()
 
         if question.timeout > 0:
-            session.question_task = asyncio.create_task(self._question_timeout(chat_id, question.timeout))
+            session.question_task = asyncio.create_task(self._question_timeout(chat_id, question.timeout, question))
 
         hint_delay = self._get_hint_delay(session)
         if not is_stealth:
@@ -357,7 +368,7 @@ class GameEngine:
                 await asyncio.sleep(10)
                 session = self.sessions.get(chat_id)
                 if (not session or session.phase != GamePhase.PLAYING
-                        or session.current_question is not question or question.answered_by is not None):
+                        or session.current_question is not question or not question.accepts_guess()):
                     return
                 question.revealed.add(position)
                 if self.on_reveal:
@@ -371,7 +382,7 @@ class GameEngine:
             return False, "", 0
 
         question = session.current_question
-        if not question or question.answered_by is not None:
+        if not question or not question.accepts_guess():
             return False, "", 0
 
         if not verify_guess(guess, question.original_word):
@@ -491,20 +502,32 @@ class GameEngine:
             session.questions.append(question)
         await self.end_game(chat_id)
 
-    async def _question_timeout(self, chat_id, timeout):
+    async def _question_timeout(self, chat_id, timeout, question=None):
+        session = self.sessions.get(chat_id)
+        if not session or session.phase != GamePhase.PLAYING:
+            return
+        question = question or session.current_question
+        if not question:
+            return
+        delay = max(0, question.deadline - time.monotonic()) if timeout > 0 and question.deadline is not None else timeout
         try:
-            await asyncio.sleep(timeout)
+            await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
         session = self.sessions.get(chat_id)
         if not session or session.phase != GamePhase.PLAYING:
             return
-        question = session.current_question
-        if not question or question.answered_by is not None or getattr(question, '_answered', False):
+        if session.current_question is not question or question.answered_by is not None or question.closed:
             return
+        # Close before any Telegram request can yield control to a late guess.
+        question.closed = True
+        if session.hint_task and not session.hint_task.done():
+            session.hint_task.cancel()
         msg = f"⏰ <b>زمان تمام شد!</b>\n🔑 کلمه صحیح: <b>{_escape_html(display_word(question.original_word))}</b>\n😔 کسی جواب نداد!"
         if self.on_update:
             await self.on_update(chat_id, msg)
+        if self.sessions.get(chat_id) is not session or session.phase != GamePhase.PLAYING:
+            return
         for p in session.players.values():
             p.streak = 0
         session.questions.append(question)
@@ -512,7 +535,8 @@ class GameEngine:
             session.inactivity_task.cancel()
             session.inactivity_task = asyncio.create_task(self._inactivity_timeout(chat_id))
         await asyncio.sleep(QUESTION_DELAY_SECONDS)
-        await self.next_question(chat_id)
+        if self.sessions.get(chat_id) is session and session.current_question is question:
+            await self.next_question(chat_id)
 
     async def _send_hint(self, chat_id, delay, is_stealth=False):
         try:
@@ -523,7 +547,7 @@ class GameEngine:
         if not session or session.phase != GamePhase.PLAYING:
             return
         question = session.current_question
-        if not question or question.answered_by is not None or question.hint_revealed:
+        if not question or not question.accepts_guess() or question.hint_revealed:
             return
         question.hint_revealed = True
         word = question.original_word
