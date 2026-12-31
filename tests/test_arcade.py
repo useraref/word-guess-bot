@@ -102,6 +102,6 @@ class KeyboardTests(unittest.TestCase):
                    (2, "اب", ("present", "absent"))]
         self.assertEqual(keyboard_letter_states(guesses), {"ب": "correct", "ا": "present"})
         game = WordleGame(chat_id=1, owner=1, group=False, phase="play", guesses=guesses)
-        labels = [button.text for row in game.keyboard().inline_keyboard for button in row]
-        self.assertIn("🟢 ب", labels)
-        self.assertIn("🟡 ا", labels)
+        buttons = {button.text: button for row in game.keyboard().inline_keyboard for button in row}
+        self.assertEqual(buttons["ب"].style, "success")
+        self.assertEqual(buttons["ا"].style, "primary")

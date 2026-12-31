@@ -99,7 +99,9 @@ def question_rich_html(question, current: int, total: int, level: str) -> str:
     else:
         tiles = "　".join(f"<mark>{escape(letter)}</mark>"
                            for letter in question.scrambled_word.split(" • "))
-        body = f"<p>{tiles}</p><p>📝 {escape(question.revealed_slots())}</p>"
+        slots = escape(question.revealed_slots())
+        body = (f"<p>🔤 حروف به‌هم‌ریخته</p><p>{tiles}</p>"
+                f"<p>💡 راهنمای جای حروف</p><p>{slots}</p>")
         instruction = "با این حروف یک کلمه بسازید و در گروه بنویسید."
     return (
         f"<h2>🎯 {title}</h2><p>{progress}</p><hr/>"

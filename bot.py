@@ -25,12 +25,11 @@ from telegram.ext import (
 from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
-from word_db import Difficulty, available_lengths
 from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html, wordle_mode_html
 import database as db
 from game_engine import engine, GamePhase
 from wordle_game import wordle
-from arcade_game import arcade, LABELS as ARCADE_LABELS
+from arcade_game import arcade, LABELS as ARCADE_LABELS, LEVELS as ARCADE_LEVELS
 
 logger = logging.getLogger(__name__)
 
@@ -166,16 +165,6 @@ def _difficulty_keyboard(prefix: str = "pick", mode: str = "normal") -> InlineKe
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
-
-
-def _length_keyboard(mode: str, difficulty: str) -> InlineKeyboardMarkup:
-    level = Difficulty(difficulty) if difficulty != "random" else None
-    lengths = available_lengths(level, stealth=mode == "stealth")
-    buttons = [InlineKeyboardButton(f"{n} حرف", callback_data=f"pick_length_{mode}_{difficulty}_{n}")
-               for n in lengths]
-    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
-    rows.append([InlineKeyboardButton("🎲 خودکار", callback_data=f"pick_length_{mode}_{difficulty}_auto")])
-    return InlineKeyboardMarkup(rows)
 
 
 # ── Chat Member Handler ──────────────────────────────────
@@ -380,6 +369,24 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     except Exception as e:
         logger.error(f"Initial answer error: {e}")
 
+    if data == "game:home" and query.message:
+        chat = query.message.chat
+        if _is_game_running(chat.id):
+            return
+        if chat.type in ("group", "supergroup"):
+            session = engine.get_or_create_session(chat.id)
+            session.keyboard_owner = user.id
+            if not await edit_rich_card(ctx.bot, chat.id, query.message.message_id,
+                                        mode_menu_html(), _mode_keyboard()):
+                await query.edit_message_text("🎮 <b>انتخاب بازی</b>", parse_mode=PARSE,
+                                              reply_markup=_mode_keyboard())
+        elif chat.type == "private":
+            if not await edit_rich_card(ctx.bot, chat.id, query.message.message_id,
+                                        welcome_html(_display_name(user)), _private_main_menu()):
+                await query.edit_message_text(_private_main_menu_text(user), parse_mode=PARSE,
+                                              reply_markup=_private_main_menu())
+        return
+
     # ── Game flow: start_flow ──
     if data == "start_flow":
         chat_id = _get_chat_id(query)
@@ -444,20 +451,17 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         session = engine.sessions.get(chat_id)
         if not chat_id or not session or (session.keyboard_owner and user.id != session.keyboard_owner):
             return
-        await _edit_status(query, "🔤 <b>طول کلمه را انتخاب کن</b>\n\nاین طول برای همه سؤال‌های بازی اعمال می‌شود.",
-                           _length_keyboard(mode, difficulty))
-        return
+        if mode not in MODE_NAMES or difficulty not in ("easy", "medium", "hard", "random"):
+            return
+        data = f"pick_length_{mode}_{difficulty}_auto"
 
     # ── Length selection starts the game ──
     if data.startswith("pick_length_"):
         mode, difficulty, length_text = data.removeprefix("pick_length_").split("_")
         if mode not in MODE_NAMES or difficulty not in ("easy", "medium", "hard", "random"):
             return
-        level = Difficulty(difficulty) if difficulty != "random" else None
         if length_text == "auto":
             word_length = None
-        elif length_text.isdigit() and int(length_text) in available_lengths(level, stealth=mode == "stealth"):
-            word_length = int(length_text)
         else:
             return
         if difficulty == "random":
@@ -737,20 +741,58 @@ async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         session and session.phase == GamePhase.PLAYING
     )
     data = query.data or ""
-    if data.startswith("arc:open:"):
-        mode = data.split(":")[-1]
-        if mode not in ARCADE_LABELS:
-            await query.answer("حالت بازی پیدا نشد.")
-            return
+    parts = data.split(":")
+    if len(parts) >= 2 and parts[1] in ("open", "choose", "level"):
         if not can_start or arcade.is_active(chat.id):
             await query.answer("بازی دیگری فعال است.", show_alert=True)
             return
-        group = chat.type != "private"
-        if group and session and session.phase == GamePhase.IDLE and session.keyboard_owner and session.keyboard_owner != user.id:
+        in_group = chat.type != "private"
+        if in_group and session and session.phase == GamePhase.IDLE and session.keyboard_owner and session.keyboard_owner != user.id:
             await query.answer("این منو برای سازنده است.")
             return
-        await query.answer()
-        await arcade.open(ctx.bot, chat.id, query.message.message_id, user.id, _display_name(user), mode, group)
+        if len(parts) < 3 or parts[2] not in ARCADE_LABELS:
+            await query.answer("حالت بازی پیدا نشد.")
+            return
+        mode = parts[2]
+        uid = str(user.id)
+        if parts[1] == "open" and len(parts) == 3:
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("👤 تک‌نفره", callback_data=f"arc:choose:{mode}:{uid}:solo", style="primary")],
+                [InlineKeyboardButton("👥 چندنفره", callback_data=f"arc:choose:{mode}:{uid}:multi")],
+                [InlineKeyboardButton("🏠 منوی اصلی", callback_data="game:home")],
+            ])
+            await query.answer()
+            await _edit_status(query, f"🎮 <b>{ARCADE_LABELS[mode]}</b>\n\nنوع بازی را انتخاب کنید.", keyboard)
+            return
+        if len(parts) < 5 or parts[3] != uid or parts[4] not in ("solo", "multi"):
+            await query.answer("این منو برای بازیکن دیگری است.")
+            return
+        if parts[1] == "choose" and len(parts) == 5:
+            kind = parts[4]
+            await query.answer()
+            if kind == "multi" and not in_group:
+                keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ انتخاب گروه", url=f"https://t.me/{ctx.bot.username}?startgroup=true")],
+                    [InlineKeyboardButton("🔙 بازگشت", callback_data=f"arc:open:{mode}")],
+                ])
+                await _edit_status(query, "👥 ربات را به گروه اضافه کنید و /play بزنید.", keyboard)
+                return
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton(label[0], callback_data=f"arc:level:{mode}:{uid}:{kind}:{key}")]
+                for key, label in ARCADE_LEVELS.items()
+            ] + [[InlineKeyboardButton("🔙 بازگشت", callback_data=f"arc:open:{mode}")]])
+            await _edit_status(query, f"📊 <b>سختی {ARCADE_LABELS[mode]}</b>\n\nسطح را انتخاب کنید.", keyboard)
+            return
+        if parts[1] == "level" and len(parts) == 6 and parts[5] in ARCADE_LEVELS:
+            kind = parts[4]
+            if kind == "multi" and not in_group:
+                await query.answer("بازی چندنفره در گروه اجرا می‌شود.")
+                return
+            await query.answer()
+            await arcade.open(ctx.bot, chat.id, query.message.message_id, user.id, _display_name(user),
+                              mode, kind == "multi", parts[5])
+            return
+        await query.answer("گزینه نامعتبر است.")
         return
     await arcade.callback(query, can_start=can_start)
 

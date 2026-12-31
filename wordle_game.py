@@ -33,6 +33,7 @@ YELLOW_POINTS = 5
 SOLVE_BONUS = 50
 SCORE_PAGE_SIZE = 5
 TILES = {"correct": "🟢", "present": "🟡", "absent": "⚫"}
+KEY_STYLES = {"correct": "success", "present": "primary", "absent": "danger"}
 logger = logging.getLogger(__name__)
 
 
@@ -176,7 +177,7 @@ class WordleGame:
             if self.invalid_draft:
                 lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
-            lines.append("🟢 جای درست · 🟡 جای دیگر · ⚫ در کلمه نیست")
+            lines.append("رنگ دکمه‌ها · سبز جای درست، آبی جای دیگر، قرمز ناموجود")
         elif self.phase == "between":
             lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(display_word(self.target))}</b>",
                           "برای ادامه، دور بعد را شروع کنید."])
@@ -228,15 +229,16 @@ class WordleGame:
         if self.phase == "between":
             return Keyboard([[button("▶️ دور بعد", "next", "success")], private_score,
                              [button("⏹ پایان بازی", "finish", "danger")]])
-        if self.phase in ("end", "stopped") and self.target:
-            return Keyboard([[button("🔄 بازی مجدد", "replay", "success")], score_buttons])
+        if self.phase in ("end", "stopped"):
+            rows = []
+            if self.target:
+                rows.extend([[button("🔄 بازی مجدد", "replay", "success")], score_buttons])
+            rows.append([Button("🏠 منوی اصلی", callback_data="game:home")])
+            return Keyboard(rows)
         if self.phase != "play":
             return None
         states = keyboard_letter_states(self.guesses)
-        def letter_label(letter):
-            marker = TILES.get(states.get(letter))
-            return f"{marker} {letter}" if marker else letter
-        rows = [[button(letter_label(letter), f"l{index}") for index, letter in
+        rows = [[button(letter, f"l{index}", KEY_STYLES.get(states.get(letter))) for index, letter in
                  enumerate(ALPHABET[start:start + 6], start)]
                 for start in range(0, len(ALPHABET), 6)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),

@@ -13,8 +13,15 @@ from telegram.error import BadRequest, TelegramError
 from game_ui import edit_rich_card, status_html
 
 logger = logging.getLogger(__name__)
-SYMBOLS = ("🍎", "🌙", "⭐", "🐱", "🍋", "💎", "🎈", "🌵")
+SYMBOLS = ("🍎", "🌙", "⭐", "🐱", "🍋", "💎", "🎈", "🌵",
+           "🍇", "🐶", "🚀", "🎲", "🍉", "🦊", "🎯", "🌻")
 LABELS = {"reaction": "واکنش سریع", "memory": "حافظه"}
+LEVELS = {
+    "easy": ("آسان", 6, 2.5, 3, 6, 16),
+    "medium": ("متوسط", 8, 1.8, 4, 4.5, 13),
+    "hard": ("سخت", 12, 1.2, 5, 3.5, 10),
+    "expert": ("فوق‌سخت", 16, 0.9, 6, 2.5, 8),
+}
 MAX_PLAYERS = 6
 ROUNDS = 5
 
@@ -27,6 +34,7 @@ class ArcadeGame:
     mode: str
     group: bool
     players: dict[int, str]
+    difficulty: str = "medium"
     token: str = field(default_factory=lambda: uuid4().hex[:10])
     phase: str = "lobby"
     round: int = 0
@@ -43,7 +51,8 @@ class ArcadeGame:
         return f'<a href="tg://user?id={uid}">{escape(self.players[uid])}</a>'
 
     def render(self):
-        lines = [f"🎮 <b>واژه‌لند · {LABELS[self.mode]}</b>"]
+        lines = [f"🎮 <b>واژه‌لند · {LABELS[self.mode]}</b>",
+                 f"📊 {LEVELS[self.difficulty][0]}"]
         if self.phase == "lobby":
             lines += [f"👥 بازیکنان {len(self.players)}/{MAX_PLAYERS}",
                       "، ".join(self.mention(uid) for uid in self.players),
@@ -76,7 +85,8 @@ class ArcadeGame:
             return Keyboard([[b("🙋 شرکت", "join", "primary"), b("🚪 خروج", "leave")],
                              [b("▶️ شروع", "start", "success")], [b("⏹ پایان", "stop", "danger")]])
         if self.phase in ("end", "stopped"):
-            return Keyboard([[b("🔄 بازی مجدد", "replay", "success")]])
+            return Keyboard([[b("🔄 بازی مجدد", "replay", "success")],
+                             [Button("🏠 منوی اصلی", callback_data="game:home")]])
         rows = []
         if self.phase in ("reaction", "memory"):
             buttons = [b(symbol, f"s{i}") for i, symbol in enumerate(self.choices)]
@@ -132,13 +142,13 @@ class ArcadeManager:
                 logger.warning("Arcade update failed: %s", exc)
         game.timer = asyncio.create_task(run())
 
-    async def open(self, bot, chat_id, message_id, uid, name, mode, group):
-        if mode not in LABELS:
+    async def open(self, bot, chat_id, message_id, uid, name, mode, group, difficulty="medium"):
+        if mode not in LABELS or difficulty not in LEVELS:
             return
         async with self.open_lock:
             if self.is_active(chat_id):
                 return
-            game = ArcadeGame(chat_id, message_id, uid, mode, group, {uid: name})
+            game = ArcadeGame(chat_id, message_id, uid, mode, group, {uid: name}, difficulty)
             if group:
                 self.pending[game.token] = game
                 self._later(bot, game, 120, "lobby", self._expire)
@@ -167,24 +177,25 @@ class ArcadeManager:
         game.result = ""
         if game.mode == "reaction":
             game.phase = "wait"
-            game.choices = random.sample(SYMBOLS, 4)
+            game.choices = random.sample(SYMBOLS, LEVELS[game.difficulty][1])
             game.sequence = [random.choice(game.choices)]
             self._later(bot, game, random.uniform(2, 5), "wait", self._show_reaction)
         else:
             game.phase = "show"
-            game.sequence = random.sample(SYMBOLS, min(2 + game.round, 6))
-            game.choices = random.sample(SYMBOLS, 8)
-            self._later(bot, game, 4 + game.round, "show", self._show_memory)
+            _, count, _, length, show_time, _ = LEVELS[game.difficulty]
+            game.choices = random.sample(SYMBOLS, count)
+            game.sequence = random.sample(game.choices, min(length + (game.round - 1) // 2, count))
+            self._later(bot, game, show_time, "show", self._show_memory)
 
     async def _show_reaction(self, bot, game):
         game.phase = "reaction"
-        self._later(bot, game, 10, "reaction", self._round_timeout)
         await self._edit(bot, game)
+        self._later(bot, game, LEVELS[game.difficulty][2], "reaction", self._round_timeout)
 
     async def _show_memory(self, bot, game):
         game.phase = "memory"
-        self._later(bot, game, 20, "memory", self._round_timeout)
         await self._edit(bot, game)
+        self._later(bot, game, LEVELS[game.difficulty][5], "memory", self._round_timeout)
 
     async def _round_timeout(self, bot, game):
         await self._finish_round(bot, game, "⏱ زمان دور تمام شد.")
@@ -231,7 +242,8 @@ class ArcadeManager:
                     return
                 self.results.pop(game.token, None)
                 await query.answer()
-                await self.open(bot, game.chat_id, game.message_id, uid, game.players[uid], game.mode, game.group)
+                await self.open(bot, game.chat_id, game.message_id, uid, game.players[uid], game.mode,
+                                game.group, game.difficulty)
                 return
             if self.games.get(game.chat_id) is not game and self.pending.get(token) is not game:
                 await query.answer("این بازی پایان یافته است.")

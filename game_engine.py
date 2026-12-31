@@ -105,8 +105,15 @@ class Question:
 
     def revealed_slots(self) -> str:
         from word_db import normalise_word
-        return " ".join(letter if i in self.revealed else "▫️"
+        return " ".join(f"【{letter}】" if i in self.revealed else "▫️"
                         for i, letter in enumerate(normalise_word(self.original_word)))
+
+    def revealed_fallback(self) -> str:
+        head, marker, tail = self.fallback_text.rpartition("\n📝 ")
+        if not marker:
+            return self.fallback_text
+        _, separator, footer = tail.partition("\n")
+        return head + marker + self.revealed_slots() + separator + footer
 
 
 @dataclass
@@ -139,6 +146,7 @@ class GameEngine:
         self.on_update = None
         self.on_question = None
         self.on_reveal = None
+        self.on_finished = None
         self.on_game_end = None
         self.on_leaderboard = None
 
@@ -445,7 +453,9 @@ class GameEngine:
         else:
             game_results = "══════════════════════════\n🏆 <b>پایان بازی</b> 🏆\n══════════════════════════\n\n😢 کسی شرکت نکرد!"
 
-        if self.on_update:
+        if self.on_finished:
+            await self.on_finished(chat_id, game_results)
+        elif self.on_update:
             await self.on_update(chat_id, game_results)
         if self.on_game_end:
             await self.on_game_end(chat_id, list(session.players.keys()))
@@ -538,11 +548,14 @@ class GameEngine:
             if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
         session.phase = GamePhase.FINISHED
-        if self.on_update:
-            await self.on_update(chat_id, "🔄 <b>بازی متوقف شد!</b>")
         sorted_players = sorted(session.players.values(), key=lambda p: p.total_score, reverse=True)
-        if sorted_players and self.on_update:
-            await self.on_update(chat_id, self._format_in_game_leaderboard(session, sorted_players))
+        result = "⏹ <b>بازی متوقف شد!</b>"
+        if sorted_players:
+            result += "\n\n" + self._format_in_game_leaderboard(session, sorted_players)
+        if self.on_finished:
+            await self.on_finished(chat_id, result)
+        elif self.on_update:
+            await self.on_update(chat_id, result)
         if self.on_game_end:
             await self.on_game_end(chat_id, list(session.players.keys()))
         return True, "🔄 بازی متوقف شد."

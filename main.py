@@ -76,8 +76,7 @@ async def post_init(app: Application) -> None:
         try:
             if await edit_rich_card(app.bot, chat_id, question.message_id, html, None):
                 return
-            text = question.fallback_text.replace("▫️", "▫️")
-            text = text.rsplit("📝 ", 1)[0] + f"📝 {question.revealed_slots()}\n⏱ ۳۰ ثانیه"
+            text = question.revealed_fallback()
             await app.bot.edit_message_text(text, chat_id=chat_id, message_id=question.message_id,
                                             parse_mode="HTML")
         except Exception as exc:
@@ -85,22 +84,18 @@ async def post_init(app: Application) -> None:
 
     engine.on_reveal = update_revealed_question
 
+    async def send_finished(chat_id, text):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 منوی اصلی", callback_data="game:home")]])
+        if await send_rich_card(app.bot, chat_id, status_html(text), keyboard) is None:
+            await app.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=keyboard)
+
+    engine.on_finished = send_finished
+
     async def on_game_end(chat_id: int, player_ids: list[int]) -> None:
         await db.increment_games_played_bulk(player_ids)
         await db.increment_group_games_played(chat_id, player_ids)
         logger.info(f"Game ended in {chat_id}: {len(player_ids)} players recorded")
-
-        if player_ids:
-            group_lb = await db.get_group_leaderboard(chat_id, 5)
-            if group_lb:
-                medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
-                text = "🏆 <b>جدول امتیازات گروه</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                for i, p in enumerate(group_lb):
-                    medal = medals[i] if i < len(medals) else f"{i+1}."
-                    name = p.get("first_name") or "بی‌نام"
-                    name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                    text += f"{medal} <b>{name}</b>: {p.get('score', 0)} امتیاز\n"
-                await send_to_chat(chat_id, text)
 
     engine.on_game_end = on_game_end
 
@@ -110,10 +105,10 @@ async def post_init(app: Application) -> None:
             points = game.scores.get(uid, 0)
             if points:
                 await db.add_score(uid, points)
-            if game.group:
+            if game.chat_id < 0:
                 await db.update_group_score(game.chat_id, uid, points, correct=points > 0)
         await db.increment_games_played_bulk(list(game.players))
-        if game.group:
+        if game.chat_id < 0:
             await db.increment_group_games_played(game.chat_id, list(game.players))
 
     arcade.on_complete = record_arcade
