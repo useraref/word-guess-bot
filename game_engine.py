@@ -102,18 +102,6 @@ class Question:
     revealed: set[int] = field(default_factory=set)
     message_id: int | None = None
     fallback_text: str = ""
-    turn_user_id: int | None = None
-    turn_name: str = ""
-    participants: list[tuple[int, str]] = field(default_factory=list)
-
-    def turn_html(self) -> str:
-        if self.turn_user_id is None:
-            return ""
-        def mention(uid, name):
-            return f'<a href="tg://user?id={uid}">{_escape_html(name)}</a>'
-        names = "، ".join(mention(uid, name) for uid, name in self.participants)
-        return f"👥 {names}\n👉 نوبت {mention(self.turn_user_id, self.turn_name)}"
-
     def revealed_slots(self) -> str:
         from word_db import normalise_word
         return " ".join(f"【{letter}】" if i in self.revealed else "▫️"
@@ -148,7 +136,6 @@ class GameSession:
     keyboard_owner: Optional[int] = None
     inline_message_id: Optional[str] = None
     word_length: int | None = None
-    turn_order: list[int] = field(default_factory=list)
 
 
 class GameEngine:
@@ -184,8 +171,7 @@ class GameEngine:
             return STEALTH_MULTIPLIER
         return 1
 
-    async def start_game(self, chat_id, difficulty=None, started_by=None, mode="normal", word_length=None,
-                         participants=None):
+    async def start_game(self, chat_id, difficulty=None, started_by=None, mode="normal", word_length=None):
         session = self.get_or_create_session(chat_id)
         if session.phase == GamePhase.PLAYING:
             return False, "⚠️ بازی در حال اجراست!"
@@ -212,10 +198,6 @@ class GameEngine:
             session.total_questions = min(TOTAL_QUESTIONS, available)
         session.question_number = 0
         session.players.clear()
-        session.turn_order = []
-        for uid, name in participants or []:
-            session.players[uid] = Player(uid, "", name)
-            session.turn_order.append(uid)
         session.questions.clear()
         session.used_words.clear()
         session.current_question = None
@@ -248,9 +230,7 @@ class GameEngine:
             f"{diff_text}"
             f"📝 تعداد سؤالات: <b>{session.total_questions}</b>\n"
             f"⏱️ زمان هر سؤال: <b>{timeout} ثانیه</b>\n\n"
-            + ("👉 هر سؤال نوبت یک بازیکن است.\n\n" if session.turn_order else
-               "💡 اولین نفر که درست جواب بدهد، امتیاز می‌گیرد!\n\n")
-            +
+            "💡 اولین نفر که درست جواب بدهد، امتیاز می‌گیرد!\n\n"
             "🏆 امتیازات:\n"
             f"  ✅ پاسخ درست: <b>{CORRECT_POINTS}</b>\n"
             f"  ⚡ سرعت: حداکثر <b>{SPEED_BONUS_MAX}</b>\n"
@@ -302,12 +282,6 @@ class GameEngine:
             is_stealth=is_stealth,
             description=description if is_stealth else "",
         )
-        if session.turn_order:
-            uid = session.turn_order[(session.question_number - 1) % len(session.turn_order)]
-            question.turn_user_id = uid
-            question.turn_name = session.players[uid].display_name
-            question.participants = [(i, session.players[i].display_name) for i in session.turn_order]
-
         session.current_question = question
         self._touch_activity(session)
 
@@ -321,8 +295,6 @@ class GameEngine:
             f"{progress}\n"
             f"{de} {dl}\n\n"
         )
-        if question.turn_user_id is not None:
-            header += question.turn_html() + "\n\n"
 
         if is_stealth:
             nbsp = "\u200c"
@@ -397,8 +369,6 @@ class GameEngine:
 
         question = session.current_question
         if not question or question.answered_by is not None:
-            return False, "", 0
-        if question.turn_user_id is not None and user_id != question.turn_user_id:
             return False, "", 0
 
         if not verify_guess(guess, question.original_word):

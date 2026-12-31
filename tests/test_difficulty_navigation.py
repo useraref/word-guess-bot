@@ -54,7 +54,7 @@ class ArcadeNavigationTests(unittest.IsolatedAsyncioTestCase):
                         await manager._show_reaction(None, game)
                     self.assertEqual(later.call_args.args[2], settings[2])
 
-    async def test_normal_difficulty_starts_without_length_menu(self):
+    async def test_normal_difficulty_starts_without_lobby(self):
         chat = SimpleNamespace(id=-99, type="group")
         query = SimpleNamespace(data="pick_diff_easy_normal", from_user=SimpleNamespace(
             id=1, first_name="Player", username=None), message=SimpleNamespace(chat=chat, message_id=42),
@@ -62,11 +62,10 @@ class ArcadeNavigationTests(unittest.IsolatedAsyncioTestCase):
         update = SimpleNamespace(callback_query=query, effective_chat=chat)
         session = SimpleNamespace(keyboard_owner=1, phase=bot.GamePhase.IDLE)
         with patch.dict(bot.engine.sessions, {-99: session}, clear=True), \
-             patch.object(bot, "_show_normal_lobby", AsyncMock()) as show:
+             patch.object(bot.engine, "start_game", AsyncMock(return_value=(True, ""))) as start, \
+             patch.object(bot.db, "get_or_create_player", AsyncMock()):
             await bot.handle_callback_query(update, SimpleNamespace())
-        self.assertEqual(show.await_args.args[2]["mode"], "normal")
-        self.assertEqual(show.await_args.args[2]["difficulty"], "easy")
-        bot.normal_lobbies.pop(show.await_args.args[1], None)
+        start.assert_awaited_once_with(-99, difficulty="easy", started_by=1, mode="normal", word_length=None)
 
 
 class HintAndEndTests(unittest.TestCase):
@@ -79,6 +78,12 @@ class HintAndEndTests(unittest.TestCase):
         self.assertIn("【ر】", fallback)
         self.assertTrue(fallback.endswith("⏱ ۳۰ ثانیه"))
         self.assertIn("راهنمای جای حروف", question_rich_html(question, 1, 5, "آسان"))
+
+    def test_scrambled_letters_use_native_code_style(self):
+        question = Question(1, "باران", "ا • ن • ب • ا • ر", "easy")
+        html = question_rich_html(question, 1, 5, "آسان")
+        self.assertNotIn("<mark>", html)
+        self.assertIn("<code> ا </code>  <code> ن </code>", html)
 
     def test_finished_menus(self):
         arcade = ArcadeGame(1, 42, 1, "memory", False, {1: "Player"}, phase="end")
