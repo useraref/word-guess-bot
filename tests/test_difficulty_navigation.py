@@ -79,11 +79,12 @@ class HintAndEndTests(unittest.TestCase):
         self.assertTrue(fallback.endswith("⏱ ۳۰ ثانیه"))
         self.assertIn("راهنمای جای حروف", question_rich_html(question, 1, 5, "آسان"))
 
-    def test_scrambled_letters_use_native_code_style(self):
+    def test_scrambled_letters_use_theme_aware_text_quote(self):
         question = Question(1, "باران", "ا • ن • ب • ا • ر", "easy")
         html = question_rich_html(question, 1, 5, "آسان")
         self.assertNotIn("<mark>", html)
-        self.assertIn("<code> ا </code>  <code> ن </code>", html)
+        self.assertNotIn("<code>", html)
+        self.assertIn("<blockquote><b>ا</b>　•　<b>ن</b>", html)
 
     def test_finished_menus(self):
         arcade = ArcadeGame(1, 42, 1, "memory", False, {1: "Player"}, phase="end")

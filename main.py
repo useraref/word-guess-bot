@@ -16,9 +16,6 @@ from game_ui import send_rich_card, status_html, edit_rich_card, question_rich_h
 
 import config
 import database as db
-from question_cards import render_question_card, question_caption
-from telegram import InputMediaPhoto
-from telegram.error import TelegramError
 from bot import setup_handlers
 from game_engine import engine
 from arcade_game import arcade
@@ -67,21 +64,6 @@ async def post_init(app: Application) -> None:
 
     engine.on_question = send_question
 
-    async def send_card_question(chat_id, question, total, level):
-        try:
-            image = render_question_card(question)
-            message = await app.bot.send_photo(chat_id, photo=image,
-                                               caption=question_caption(question, total, level),
-                                               parse_mode="HTML")
-            question.image_card = True
-            return message.message_id
-        except (TelegramError, OSError, ValueError) as exc:
-            logger.warning("Could not send letter card, using text: %s", exc)
-            rich = question_rich_html(question, question.question_number, total, level)
-            return await send_question(chat_id, question.fallback_text, rich)
-
-    engine.on_card_question = send_card_question
-
     async def update_revealed_question(chat_id, question):
         if not question.message_id:
             return
@@ -89,25 +71,6 @@ async def post_init(app: Application) -> None:
         if not session:
             return
         labels = {"easy": "آسان", "medium": "متوسط", "hard": "سخت"}
-        if question.image_card:
-            try:
-                media = InputMediaPhoto(render_question_card(question),
-                                        caption=question_caption(question, session.total_questions,
-                                                                 labels.get(question.difficulty, "")),
-                                        parse_mode="HTML")
-                await app.bot.edit_message_media(media=media, chat_id=chat_id, message_id=question.message_id)
-            except (TelegramError, OSError, ValueError) as exc:
-                logger.warning("Could not update letter card: %s", exc)
-                try:
-                    await app.bot.edit_message_caption(
-                        chat_id=chat_id, message_id=question.message_id, parse_mode="HTML",
-                        caption=question_caption(question, session.total_questions,
-                                                 labels.get(question.difficulty, ""))
-                        + f"\n💡 {question.revealed_slots()}",
-                    )
-                except TelegramError as fallback_exc:
-                    logger.warning("Could not update letter hint caption: %s", fallback_exc)
-            return
         html = question_rich_html(question, question.question_number, session.total_questions,
                                   labels.get(question.difficulty, ""))
         try:

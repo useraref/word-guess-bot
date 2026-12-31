@@ -97,11 +97,11 @@ def question_rich_html(question, current: int, total: int, level: str) -> str:
         body = f"<p>{escape(question.description)}</p>"
         instruction = "پاسخ معما را در گروه بنویسید."
     else:
-        tiles = "  ".join(f"<code> {escape(letter)} </code>"
-                           for letter in question.scrambled_word.split(" • "))
+        tiles = "　•　".join(f"<b>{escape(letter)}</b>"
+                              for letter in question.scrambled_word.split(" • "))
         slots = escape(question.revealed_slots())
-        body = (f"<p>🔤 حروف به‌هم‌ریخته</p><p>{tiles}</p>"
-                f"<p>💡 راهنمای جای حروف</p><p>{slots}</p>")
+        body = (f"<p>🔤 حروف به‌هم‌ریخته</p><blockquote>{tiles}</blockquote>"
+                f"<p>💡 راهنمای جای حروف</p><blockquote>{slots}</blockquote>")
         instruction = "با این حروف یک کلمه بسازید و در گروه بنویسید."
     return (
         f"<h2>🎯 {title}</h2><p>{progress}</p><hr/>"
