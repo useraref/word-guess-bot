@@ -102,6 +102,7 @@ class Question:
     revealed: set[int] = field(default_factory=set)
     message_id: int | None = None
     fallback_text: str = ""
+    image_card: bool = False
     def revealed_slots(self) -> str:
         from word_db import normalise_word
         return " ".join(f"【{letter}】" if i in self.revealed else "▫️"
@@ -144,6 +145,7 @@ class GameEngine:
         self.recent = RecentWords()
         self.on_update = None
         self.on_question = None
+        self.on_card_question = None
         self.on_reveal = None
         self.on_finished = None
         self.on_game_end = None
@@ -319,7 +321,9 @@ class GameEngine:
             )
 
         question.fallback_text = msg
-        if self.on_question:
+        if self.on_card_question and not is_stealth:
+            question.message_id = await self.on_card_question(chat_id, question, session.total_questions, dl)
+        elif self.on_question:
             rich_html = question_rich_html(question, session.question_number, session.total_questions, dl)
             question.message_id = await self.on_question(chat_id, msg, rich_html)
         elif self.on_update:
