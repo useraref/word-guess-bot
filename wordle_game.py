@@ -166,6 +166,8 @@ class WordleGame:
             if self.difficulty == "easy" and self.target in CATEGORY_BY_WORD:
                 lines.append(f"🗂 دسته‌بندی · {escape(CATEGORY_BY_WORD[self.target])}")
         lines.append("")
+        if self.guesses:
+            lines.append("🔎 <b>حدس‌ها</b>")
         for uid, word, result in self.guesses:
             circles = "".join(TILES[cell] for cell in result)
             lines.append(f"\u200f<b>{escape(display_word(word))}</b>  {circles}")
@@ -174,7 +176,7 @@ class WordleGame:
                 lines.append(f"\u200f<b>{escape(self.draft)}</b>  " + "🔴" * len(self.target))
             lines.append("")
             if self.group:
-                lines.append(f"👉 نوبت {self.mention(self.turn)}")
+                lines.append(f"👉 <b>نوبت</b> {self.mention(self.turn)}")
             lines.append(f"✍️ کلمه فعلی · <code>{escape(self.draft) or '…'}</code>")
             if self.invalid_draft:
                 lines.append("🟥 واژه در واژه‌نامه پیدا نشد. کلمه را اصلاح کنید؛ حدسی مصرف نشد.")
@@ -257,6 +259,29 @@ class WordleManager:
         self.results: OrderedDict[str, WordleGame] = OrderedDict()
         self.recent = RecentWords()
         self.open_lock = asyncio.Lock()
+        self.on_complete = None
+
+    def _retire(self, game):
+        self._cancel_expiry(game)
+        self._cancel_draft_edit(game)
+        if self.games.get(game.chat_id) is game:
+            self.games.pop(game.chat_id, None)
+        self.pending.pop(game.token, None)
+        if game.target:
+            self._remember_result(game)
+
+    async def _try_edit(self, bot, game):
+        try:
+            await self._edit(bot, game)
+        except TelegramError as exc:
+            logger.warning("Wordle message edit failed: %s", exc)
+
+    async def _save_result(self, game):
+        if self.on_complete:
+            try:
+                await self.on_complete(game)
+            except Exception:
+                logger.exception("Wordle result persistence failed")
 
     def _remember_result(self, game: WordleGame):
         self.results[game.token] = game
@@ -290,12 +315,13 @@ class WordleManager:
     def is_active(self, chat_id: int) -> bool:
         return chat_id in self.games
 
-    def _start(self, game: WordleGame):
+    async def _start(self, game: WordleGame):
         pool = difficulty_targets(game.group, game.difficulty, game.word_length)
+        await self.recent.hydrate(game.chat_id)
         recent = self.recent.get(game.chat_id)
         fresh = [word for word in pool if word not in recent]
         game.target = random.choice(fresh or pool)
-        self.recent.remember(game.chat_id, game.target)
+        await self.recent.remember_saved(game.chat_id, game.target)
         game.guesses.clear()
         game.draft = ""
         game.invalid_draft = False
@@ -320,7 +346,7 @@ class WordleManager:
                         return
                     if game.phase == "between":
                         game.round_number += 1
-                        self._start(game)
+                        await self._start(game)
                         self._arm_expiry(bot, game)
                         try:
                             await self._edit(bot, game)
@@ -330,16 +356,8 @@ class WordleManager:
                     self._cancel_draft_edit(game)
                     game.score_page = None
                     game.phase = "stopped"
-                    try:
-                        await self._edit(bot, game)
-                    except TelegramError as exc:
-                        logger.warning("Wordle expiry edit failed: %s", exc)
-                    finally:
-                        if self.games.get(game.chat_id) is game:
-                            self.games.pop(game.chat_id, None)
-                        self.pending.pop(game.token, None)
-                        if game.target:
-                            self._remember_result(game)
+                    self._retire(game)
+                    await self._try_edit(bot, game)
             except asyncio.CancelledError:
                 pass
 
@@ -522,7 +540,7 @@ class WordleManager:
                             if self.is_active(game.chat_id):
                                 note = "بازی دیگری در این گفتگو فعال است."
                             else:
-                                self._start(game)
+                                await self._start(game)
                                 self.games[game.chat_id] = game
                                 self.pending.pop(game.token, None)
                 else:
@@ -570,10 +588,14 @@ class WordleManager:
                     note = "فقط سازنده می‌تواند دور بعد را شروع کند."
                 else:
                     game.round_number += 1
-                    self._start(game)
+                    await self._start(game)
             else:
                 note = "بازی پایان یافته است."
             draft_action = action in ("back", "clear") or (action.startswith("l") and action[1:].isdigit())
+            if game.phase in ("end", "stopped"):
+                if game.phase == "end":
+                    await self._save_result(game)
+                self._retire(game)
             if not note and game.phase not in ("end", "stopped") and action not in ("scores", "mine"):
                 self._arm_expiry(query.get_bot(), game)
             if game.phase == "play" and draft_action and not note:
@@ -583,17 +605,11 @@ class WordleManager:
                 await query.answer(note or None)
                 if not note:
                     self._cancel_draft_edit(game)
-                    await self._edit(query.get_bot(), game)
-            if game.phase in ("end", "stopped"):
-                self._cancel_expiry(game)
-                if game.target:
-                    self._remember_result(game)
-                if self.games.get(game.chat_id) is game:
-                    self.games.pop(game.chat_id, None)
-                self.pending.pop(game.token, None)
+                    await self._try_edit(query.get_bot(), game)
 
     async def stop(self, bot, chat_id: int, uid: int) -> bool:
-        game = self.games.get(chat_id)
+        game = self.games.get(chat_id) or next(
+            (g for g in reversed(list(self.pending.values())) if g.chat_id == chat_id and g.owner == uid), None)
         if not game or uid != game.owner:
             return False
         async with game.lock:
@@ -601,10 +617,8 @@ class WordleManager:
             self._cancel_expiry(game)
             game.score_page = None
             game.phase = "stopped"
-            await self._edit(bot, game)
-            if game.target:
-                self._remember_result(game)
-            self.games.pop(chat_id, None)
+            self._retire(game)
+            await self._try_edit(bot, game)
         return True
 
 

@@ -9,8 +9,11 @@ Make sure to set BOT_TOKEN in your .env file or environment.
 
 import logging
 import sys
+import asyncio
+import sqlite3
 
 from telegram.ext import Application
+from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 from game_ui import send_rich_card, status_html, edit_rich_card, question_rich_html
 
@@ -19,6 +22,9 @@ import database as db
 from bot import setup_handlers
 from game_engine import engine
 from arcade_game import arcade
+from wordle_game import wordle
+from match_store import record_match
+import history_store
 
 # ── Logging ───────────────────────────────────────────────
 
@@ -36,6 +42,9 @@ logger = logging.getLogger(__name__)
 async def post_init(app: Application) -> None:
     """Called after the Application is initialized."""
     await db.init_db()
+    await history_store.initialize()
+    engine.recent.attach(history_store, "words")
+    wordle.recent.attach(history_store, "wordle")
     logger.info("Database initialized")
 
     async def send_to_chat(chat_id: int, text: str):
@@ -57,7 +66,11 @@ async def post_init(app: Application) -> None:
     engine.on_update = send_to_chat
 
     async def send_question(chat_id: int, fallback: str, rich_html: str):
-        message_id = await send_rich_card(app.bot, chat_id, rich_html)
+        try:
+            message_id = await send_rich_card(app.bot, chat_id, rich_html)
+        except TelegramError as exc:
+            logger.warning("Question delivery failed: %s", exc)
+            message_id = None
         if message_id is None:
             return await send_to_chat(chat_id, fallback)
         return message_id
@@ -87,8 +100,11 @@ async def post_init(app: Application) -> None:
     async def send_finished(chat_id, text):
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 منوی اصلی", callback_data="game:home")]])
-        if await send_rich_card(app.bot, chat_id, status_html(text), keyboard) is None:
-            await app.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=keyboard)
+        try:
+            if await send_rich_card(app.bot, chat_id, status_html(text), keyboard) is None:
+                await app.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=keyboard)
+        except TelegramError as exc:
+            logger.warning("Final message delivery failed: %s", exc)
 
     engine.on_finished = send_finished
 
@@ -99,19 +115,25 @@ async def post_init(app: Application) -> None:
 
     engine.on_game_end = on_game_end
 
+    async def save_completed_match(kind, game) -> None:
+        for attempt in range(3):
+            try:
+                await record_match(f"{kind}:{game.token}", game.chat_id, game.players, game.scores)
+                return
+            except sqlite3.OperationalError:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.2 * (2 ** attempt))
+
     async def record_arcade(game) -> None:
-        for uid, name in game.players.items():
-            await db.get_or_create_player(uid, first_name=name)
-            points = game.scores.get(uid, 0)
-            if points:
-                await db.add_score(uid, points)
-            if game.chat_id < 0:
-                await db.update_group_score(game.chat_id, uid, points, correct=points > 0)
-        await db.increment_games_played_bulk(list(game.players))
-        if game.chat_id < 0:
-            await db.increment_group_games_played(game.chat_id, list(game.players))
+        await save_completed_match("arcade", game)
 
     arcade.on_complete = record_arcade
+
+    async def record_wordle(game) -> None:
+        await save_completed_match("wordle", game)
+
+    wordle.on_complete = record_wordle
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats

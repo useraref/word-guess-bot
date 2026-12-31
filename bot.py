@@ -260,10 +260,15 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat_id = update.effective_chat.id
     if arcade.is_active(chat_id):
-        await arcade.stop(ctx.bot, chat_id, user.id)
+        if not await arcade.stop(ctx.bot, chat_id, user.id):
+            await update.message.reply_text("فقط سازنده می‌تواند بازی را پایان دهد.")
         return
     if wordle.is_active(chat_id):
-        await wordle.stop(ctx.bot, chat_id, user.id)
+        if not await wordle.stop(ctx.bot, chat_id, user.id):
+            await update.message.reply_text("فقط سازنده می‌تواند بازی را پایان دهد.")
+        return
+
+    if await wordle.stop(ctx.bot, chat_id, user.id) or await arcade.stop(ctx.bot, chat_id, user.id):
         return
 
     session = engine.sessions.get(chat_id)
@@ -607,17 +612,6 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
             logger.info(f"Stats updated: user={user.id}, points={points}")
         except Exception as e:
             logger.error(f"Failed to update stats: {e}")
-    else:
-        # Wrong guess: reset the player's streak.
-        try:
-            player = session.players.get(user.id)
-            if player and player.streak > 0:
-                player.streak = 0
-                await db.reset_streak(user.id)
-        except Exception as e:
-            logger.error(f"Failed to reset streak: {e}")
-
-
 async def cmd_grouptop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_group(update):
         await update.message.reply_text("⚠️ این دستور فقط در گروه کار می‌کند.")

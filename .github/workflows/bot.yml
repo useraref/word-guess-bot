@@ -2,38 +2,72 @@ name: Word Guess Bot
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   schedule:
-    # هر ۶ ساعت ری‌استارت شود
-    - cron: '0 */6 * * *'
-  
+    - cron: '0 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 concurrency:
   group: word-guess-bot
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-    
+    timeout-minutes: 65
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Install dependencies
         run: pip install -r requirements.txt
-
-      - name: Run bot
+      - name: Run tests
+        env:
+          DB_PATH: /tmp/bot-tests.db
+        run: python -m unittest discover -s tests -q
+      - name: Restore latest database snapshot
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DB_PATH: /tmp/game.db
+        run: |
+          set -euo pipefail
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" | jq -s '[.[].artifacts[] | select((.name | startswith("bot-db-")) and (.expired == false))] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$id" ]; then
+            echo 'No previous snapshot found; starting a new database.'
+          else
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/bot-db.zip
+            unzip -p /tmp/bot-db.zip game.db > "$DB_PATH"
+            python -c 'import sqlite3; c=sqlite3.connect("file:/tmp/game.db?mode=ro", uri=True); assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"'
+          fi
+      - name: Run bot for this window
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DB_PATH: /tmp/game.db
-        run: python main.py
-        timeout-minutes: 345
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=30s 55m python main.py
+          result=$?
+          if [ "$result" -eq 124 ]; then exit 0; fi
+          exit "$result"
+      - name: Create verified snapshot
+        id: snapshot
+        if: always() && steps.restore.outcome == 'success'
+        run: |
+          if [ -f /tmp/game.db ]; then
+            python tools/sqlite_snapshot.py /tmp/game.db /tmp/bot-snapshot/game.db
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload database snapshot
+        if: always() && steps.snapshot.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-db-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/bot-snapshot/game.db
+          retention-days: 90
+          if-no-files-found: error

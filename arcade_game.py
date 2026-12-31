@@ -203,13 +203,19 @@ class ArcadeManager:
 
     async def _show_reaction(self, bot, game):
         game.phase = "reaction"
-        await self._edit(bot, game)
         self._later(bot, game, LEVELS[game.difficulty][2], "reaction", self._round_timeout)
+        await self._try_edit(bot, game)
 
     async def _show_memory(self, bot, game):
         game.phase = "memory"
-        await self._edit(bot, game)
         self._later(bot, game, LEVELS[game.difficulty][5], "memory", self._round_timeout)
+        await self._try_edit(bot, game)
+
+    async def _try_edit(self, bot, game):
+        try:
+            await self._edit(bot, game)
+        except TelegramError as exc:
+            logger.warning("Arcade message edit failed: %s", exc)
 
     async def _round_timeout(self, bot, game):
         await self._finish_turn(bot, game, "⏱ زمان نوبت تمام شد.")
@@ -351,15 +357,18 @@ class ArcadeManager:
                 await self._edit(bot, game)
 
     async def stop(self, bot, chat_id, uid):
-        game = self.games.get(chat_id)
+        game = self.games.get(chat_id) or next(
+            (g for g in reversed(list(self.pending.values())) if g.chat_id == chat_id and g.owner == uid), None)
         if not game or game.owner != uid:
             return False
         async with game.lock:
             self._cancel(game)
             game.phase = "stopped"
-            self.games.pop(chat_id, None)
+            if self.games.get(chat_id) is game:
+                self.games.pop(chat_id, None)
+            self.pending.pop(game.token, None)
             self._remember(game)
-            await self._edit(bot, game)
+            await self._try_edit(bot, game)
             return True
 
 

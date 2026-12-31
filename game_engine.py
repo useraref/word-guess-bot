@@ -268,6 +268,9 @@ class GameEngine:
         is_stealth = session.mode == GameMode.STEALTH
         timeout = self._get_timeout(session)
 
+        await self.recent.hydrate(chat_id)
+        if self.sessions.get(chat_id) is not session or session.phase != GamePhase.PLAYING:
+            return
         recent = self.recent.get(chat_id)
         if is_stealth:
             original, description, difficulty = get_stealth_word(
@@ -279,7 +282,9 @@ class GameEngine:
                 session.difficulty, exclude=session.used_words, recent=recent, length=session.word_length
             )
         session.used_words.add(original)
-        self.recent.remember(chat_id, original)
+        await self.recent.remember_saved(chat_id, original)
+        if self.sessions.get(chat_id) is not session or session.phase != GamePhase.PLAYING:
+            return
 
         question = Question(
             question_number=session.question_number,
@@ -290,6 +295,7 @@ class GameEngine:
             timeout=timeout,
             is_stealth=is_stealth,
             description=description if is_stealth else "",
+            closed=True,
         )
         session.current_question = question
         self._touch_activity(session)
@@ -331,6 +337,12 @@ class GameEngine:
         if self.on_question:
             rich_html = question_rich_html(question, session.question_number, session.total_questions, dl)
             question.message_id = await self.on_question(chat_id, msg, rich_html)
+            if self.sessions.get(chat_id) is not session or session.phase != GamePhase.PLAYING:
+                return
+            if question.message_id is None:
+                question.closed = True
+                await self.end_game(chat_id)
+                return
         elif self.on_update:
             await self.on_update(chat_id, msg)
 
@@ -338,6 +350,7 @@ class GameEngine:
         question.started_at = time.time()
         if question.timeout > 0:
             question.deadline = time.monotonic() + question.timeout
+        question.closed = False
 
         if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
             session.question_task.cancel()
@@ -396,6 +409,9 @@ class GameEngine:
             session.players[user_id] = Player(user_id=user_id, username=username, display_name=display_name)
 
         player = session.players[user_id]
+        for other_id, other in session.players.items():
+            if other_id != user_id:
+                other.streak = 0
         question.answered_by = user_id
         question.answer_time = elapsed
         question._answered = True

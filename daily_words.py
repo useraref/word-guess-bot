@@ -22,9 +22,11 @@ _GROUPS = {
     "ورزش": "فوتبالیست کوهنوردی قایقرانی ورزشکار ورزشگاه بدنسازی",
 }
 
+from daily_expansion import EXTRA_GROUPS
+
 CATEGORY_BY_WORD = {}
 DISPLAY_BY_WORD = {}
-for category, words in _GROUPS.items():
+for category, words in (*_GROUPS.items(), *EXTRA_GROUPS.items()):
     for word in words.split():
         key = word.replace("\u200c", "")
         CATEGORY_BY_WORD.setdefault(key, category)
