@@ -25,10 +25,12 @@ from telegram.ext import (
 from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
+from word_db import Difficulty, available_lengths
 from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html, wordle_mode_html
 import database as db
 from game_engine import engine, GamePhase
 from wordle_game import wordle
+from arcade_game import arcade, LABELS as ARCADE_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +89,7 @@ def _get_chat_id(query) -> int | None:
 
 def _is_game_running(chat_id: int) -> bool:
     session = engine.sessions.get(chat_id)
-    return session is not None and session.phase == GamePhase.PLAYING
+    return arcade.is_active(chat_id) or (session is not None and session.phase == GamePhase.PLAYING)
 
 
 def _is_starter(chat_id: int, user_id: int) -> bool:
@@ -131,6 +133,8 @@ def _private_main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top", style="success"),
         ],
         [InlineKeyboardButton("🟩 وردل", callback_data="wdl:solo", style="success")],
+        [InlineKeyboardButton("⚡ واکنش سریع", callback_data="arc:open:reaction"),
+         InlineKeyboardButton("🧠 حافظه", callback_data="arc:open:memory")],
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -140,10 +144,12 @@ def _private_main_menu() -> InlineKeyboardMarkup:
 
 def _mode_keyboard(prefix: str = "pick") -> InlineKeyboardMarkup:
     keyboard = [
-        [InlineKeyboardButton("🟩 وردل", callback_data="wdl:open", style="success")],
-        [InlineKeyboardButton("🎮 عادی", callback_data=f"{prefix}_mode_normal", style="primary")],
-        [InlineKeyboardButton("⚡ بلیتز برق (3x)", callback_data=f"{prefix}_mode_blitz", style="danger")],
-        [InlineKeyboardButton("🕵️ استتار (2x)", callback_data=f"{prefix}_mode_stealth")],
+        [InlineKeyboardButton("🟩 وردل", callback_data="wdl:open", style="success"),
+         InlineKeyboardButton("🎮 عادی", callback_data=f"{prefix}_mode_normal")],
+        [InlineKeyboardButton("⚡ بلیتز", callback_data=f"{prefix}_mode_blitz"),
+         InlineKeyboardButton("🕵️ استتار", callback_data=f"{prefix}_mode_stealth")],
+        [InlineKeyboardButton("⚡ واکنش سریع", callback_data="arc:open:reaction"),
+         InlineKeyboardButton("🧠 حافظه", callback_data="arc:open:memory")],
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -160,6 +166,16 @@ def _difficulty_keyboard(prefix: str = "pick", mode: str = "normal") -> InlineKe
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
+
+
+def _length_keyboard(mode: str, difficulty: str) -> InlineKeyboardMarkup:
+    level = Difficulty(difficulty) if difficulty != "random" else None
+    lengths = available_lengths(level, stealth=mode == "stealth")
+    buttons = [InlineKeyboardButton(f"{n} حرف", callback_data=f"pick_length_{mode}_{difficulty}_{n}")
+               for n in lengths]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    rows.append([InlineKeyboardButton("🎲 خودکار", callback_data=f"pick_length_{mode}_{difficulty}_auto")])
+    return InlineKeyboardMarkup(rows)
 
 
 # ── Chat Member Handler ──────────────────────────────────
@@ -196,6 +212,8 @@ def _game_help_text() -> str:
         "🎮 <b>عادی</b> · حروف به‌هم‌ریخته رو مرتب کن.\n"
         f"⚡ <b>بلیتز</b> · چالش سرعت با امتیاز {config.BLITZ_MULTIPLIER} برابر.\n"
         f"🕵️ <b>استتار</b> · از روی معما جواب بده و امتیاز {config.STEALTH_MULTIPLIER} برابر بگیر.\n\n"
+        "⚡ <b>واکنش سریع</b> · پس از علامت، نماد درست را سریع بزن.\n"
+        "🧠 <b>حافظه</b> · ترتیب نمادها را به خاطر بسپار و تکرار کن.\n\n"
         "🎯 <b>دستورها</b>\n"
         "/play – شروع بازی گروهی\n"
         "/wordle – وردل تک‌نفره یا چندنفره\n"
@@ -252,6 +270,9 @@ async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat_id = update.effective_chat.id
+    if arcade.is_active(chat_id):
+        await arcade.stop(ctx.bot, chat_id, user.id)
+        return
     if wordle.is_active(chat_id):
         await wordle.stop(ctx.bot, chat_id, user.id)
         return
@@ -345,6 +366,9 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     data = query.data
     user = query.from_user
+    if update.effective_chat and arcade.is_active(update.effective_chat.id):
+        await query.answer("بازی دیگری در حال اجراست.")
+        return
     if update.effective_chat and wordle.is_active(update.effective_chat.id):
         await query.answer("وردل در حال اجراست.")
         return
@@ -414,11 +438,28 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             pass
         return
 
-    # ── pick_diff → start game ──
     if data.startswith("pick_diff_"):
-        parts = data.replace("pick_diff_", "").rsplit("_", 1)
-        difficulty = parts[0] if parts else "random"
-        mode = parts[1] if len(parts) > 1 else "normal"
+        difficulty, mode = data.removeprefix("pick_diff_").rsplit("_", 1)
+        chat_id = _get_chat_id(query)
+        session = engine.sessions.get(chat_id)
+        if not chat_id or not session or (session.keyboard_owner and user.id != session.keyboard_owner):
+            return
+        await _edit_status(query, "🔤 <b>طول کلمه را انتخاب کن</b>\n\nاین طول برای همه سؤال‌های بازی اعمال می‌شود.",
+                           _length_keyboard(mode, difficulty))
+        return
+
+    # ── Length selection starts the game ──
+    if data.startswith("pick_length_"):
+        mode, difficulty, length_text = data.removeprefix("pick_length_").split("_")
+        if mode not in MODE_NAMES or difficulty not in ("easy", "medium", "hard", "random"):
+            return
+        level = Difficulty(difficulty) if difficulty != "random" else None
+        if length_text == "auto":
+            word_length = None
+        elif length_text.isdigit() and int(length_text) in available_lengths(level, stealth=mode == "stealth"):
+            word_length = int(length_text)
+        else:
+            return
         if difficulty == "random":
             difficulty = None
         chat_id = _get_chat_id(query)
@@ -437,7 +478,8 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             except Exception: pass
             return
         await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
-        success, msg = await engine.start_game(chat_id, difficulty=difficulty, started_by=user.id, mode=mode)
+        success, msg = await engine.start_game(chat_id, difficulty=difficulty, started_by=user.id,
+                                               mode=mode, word_length=word_length)
         if success:
             mode_icons = {"normal": "🎮", "blitz": "⚡", "stealth": "🕵️"}
             diff_names = {"easy": "🟢 آسان", "medium": "🟡 متوسط", "hard": "🔴 سخت"}
@@ -643,7 +685,7 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     data = query.data or ""
     menu_action = data in ("wdl:open", "wdl:solo") or data.startswith(("wdl:menu:", "wdl:mode:"))
     if not menu_action:
-        if data.endswith(":start") and update.effective_chat and _is_game_running(update.effective_chat.id):
+        if data.endswith((":start", ":replay")) and update.effective_chat and _is_game_running(update.effective_chat.id):
             await query.answer("بازی دیگری در این گفتگو فعال است.")
             return
         await wordle.callback(query)
@@ -684,6 +726,35 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     await wordle.open(ctx.bot, chat.id, user.id, _display_name(user), parts[3] == "multi", mid)
 
 
+async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    chat, user = update.effective_chat, query.from_user
+    if not chat or not query.message or chat.type not in ("private", "group", "supergroup"):
+        await query.answer("این گزینه در دسترس نیست.")
+        return
+    session = engine.sessions.get(chat.id)
+    can_start = not wordle.is_active(chat.id) and not (
+        session and session.phase == GamePhase.PLAYING
+    )
+    data = query.data or ""
+    if data.startswith("arc:open:"):
+        mode = data.split(":")[-1]
+        if mode not in ARCADE_LABELS:
+            await query.answer("حالت بازی پیدا نشد.")
+            return
+        if not can_start or arcade.is_active(chat.id):
+            await query.answer("بازی دیگری فعال است.", show_alert=True)
+            return
+        group = chat.type != "private"
+        if group and session and session.phase == GamePhase.IDLE and session.keyboard_owner and session.keyboard_owner != user.id:
+            await query.answer("این منو برای سازنده است.")
+            return
+        await query.answer()
+        await arcade.open(ctx.bot, chat.id, query.message.message_id, user.id, _display_name(user), mode, group)
+        return
+    await arcade.callback(query, can_start=can_start)
+
+
 def setup_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("play", cmd_play))
@@ -695,5 +766,6 @@ def setup_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("wordle", cmd_wordle))
     app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(wordle_callback, pattern=r"^wdl:"))
+    app.add_handler(CallbackQueryHandler(arcade_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))

@@ -14,6 +14,7 @@ from telegram.error import BadRequest, TelegramError
 from game_ui import send_rich_card, edit_rich_card, status_html
 from word_db import normalise_word
 from wordle_words import ALPHABET, WORDS, difficulty_targets
+from daily_words import CATEGORY_BY_WORD, DAILY_WORDS, display_word
 from recent_words import RecentWords
 
 MAX_GUESSES = 6
@@ -33,6 +34,17 @@ SOLVE_BONUS = 50
 SCORE_PAGE_SIZE = 5
 TILES = {"correct": "🟢", "present": "🟡", "absent": "⚫"}
 logger = logging.getLogger(__name__)
+
+
+def keyboard_letter_states(guesses) -> dict[str, str]:
+    """Keep the strongest known evidence for each letter."""
+    priority = {"absent": 1, "present": 2, "correct": 3}
+    states = {}
+    for _, word, result in guesses:
+        for letter, state in zip(word, result):
+            if priority[state] > priority.get(states.get(letter), 0):
+                states[letter] = state
+    return states
 
 
 def evaluate(target: str, guess: str) -> tuple[str, ...]:
@@ -74,6 +86,7 @@ class WordleGame:
     rounds: int = 3
     difficulty: str = "medium"
     max_guesses: int = MAX_GUESSES
+    word_length: int | None = None
     round_number: int = 1
     scores: dict[int, int] = field(default_factory=dict)
     last_result: str = ""
@@ -137,6 +150,7 @@ class WordleGame:
             lines.extend([f"🔁 تعداد دورها · <b>{self.rounds}</b>",
                           f"📊 سختی · <b>{DIFFICULTIES[self.difficulty]}</b>",
                           f"🎯 فرصت حدس هر دور · <b>{self.max_guesses}</b>",
+                          f"🔤 طول کلمه · <b>{self.word_length or 'خودکار'}</b>",
                           "تعداد دور را انتخاب کنید و سپس بازی را شروع کنید.",
                           f"🟩 {GREEN_POINTS} امتیاز برای جای درست · 🟨 {YELLOW_POINTS} برای جای دیگر",
                           f"🏆 پاداش کشف کلمه · {SOLVE_BONUS} امتیاز"])
@@ -146,10 +160,12 @@ class WordleGame:
                  f"🔤 {len(self.target)} حرف"]
         if self.phase == "play":
             lines.append(f"🎯 فرصت حدس باقی‌مانده {self.max_guesses - len(self.guesses)} از {self.max_guesses}")
+            if self.difficulty == "easy" and self.target in CATEGORY_BY_WORD:
+                lines.append(f"🗂 دسته‌بندی · {escape(CATEGORY_BY_WORD[self.target])}")
         lines.append("")
         for uid, word, result in self.guesses:
             circles = "".join(TILES[cell] for cell in result)
-            lines.append(f"\u200f<b>{escape(word)}</b>  {circles}")
+            lines.append(f"\u200f<b>{escape(display_word(word))}</b>  {circles}")
         if self.phase == "play":
             if self.invalid_draft:
                 lines.append(f"\u200f<b>{escape(self.draft)}</b>  " + "🔴" * len(self.target))
@@ -162,16 +178,16 @@ class WordleGame:
             lines.append("حروف را بزنید و کلمه را ثبت کنید.")
             lines.append("🟢 جای درست · 🟡 جای دیگر · ⚫ در کلمه نیست")
         elif self.phase == "between":
-            lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(self.target)}</b>",
+            lines.extend(["", self.last_result, f"🔐 پاسخ دور · <b>{escape(display_word(self.target))}</b>",
                           "برای ادامه، دور بعد را شروع کنید."])
         elif self.phase == "stopped":
             lines.extend(["", "⏹ بازی متوقف شد."])
             if self.target:
-                lines.append(f"🔐 پاسخ · <b>{escape(self.target)}</b>")
+                lines.append(f"🔐 پاسخ · <b>{escape(display_word(self.target))}</b>")
         else:
             won = bool(self.guesses and self.guesses[-1][1] == self.target)
             lines.extend(["", "🏆 <b>کلمه پیدا شد!</b>" if won else "🏁 <b>بازی پایان یافت.</b>",
-                          f"🔐 پاسخ · <b>{escape(self.target)}</b>"])
+                          f"🔐 پاسخ · <b>{escape(display_word(self.target))}</b>"])
             if won and self.group:
                 lines.append(f"🎉 حدس آخر · {self.mention(self.guesses[-1][0])}")
         return "\n".join(lines)
@@ -204,6 +220,8 @@ class WordleGame:
             rows.append([button(f"{'✅ ' if self.difficulty == key else ''}{label}", f"diff{key}")
                          for key, label in DIFFICULTIES.items()])
             rows.append([button("➖ حدس", "guessless"), button("➕ حدس", "guessmore")])
+            rows.append([button("➖ طول", "lengthless"), button("🔤 طول خودکار", "lengthauto"),
+                         button("➕ طول", "lengthmore")])
             rows.append([button("▶️ شروع بازی", "start", "success")])
             rows.append([button("⏹ پایان بازی", "finish", "danger")])
             return Keyboard(rows)
@@ -211,12 +229,16 @@ class WordleGame:
             return Keyboard([[button("▶️ دور بعد", "next", "success")], private_score,
                              [button("⏹ پایان بازی", "finish", "danger")]])
         if self.phase in ("end", "stopped") and self.target:
-            return Keyboard([score_buttons])
+            return Keyboard([[button("🔄 بازی مجدد", "replay", "success")], score_buttons])
         if self.phase != "play":
             return None
-        rows = [[button(letter, f"l{index}") for index, letter in
-                 enumerate(ALPHABET[start:start + 7], start)]
-                for start in range(0, len(ALPHABET), 7)]
+        states = keyboard_letter_states(self.guesses)
+        def letter_label(letter):
+            marker = TILES.get(states.get(letter))
+            return f"{marker} {letter}" if marker else letter
+        rows = [[button(letter_label(letter), f"l{index}") for index, letter in
+                 enumerate(ALPHABET[start:start + 6], start)]
+                for start in range(0, len(ALPHABET), 6)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),
                      button("✅ ثبت کلمه", "submit", "success")])
         rows.append(private_score)
@@ -265,7 +287,7 @@ class WordleManager:
         return chat_id in self.games
 
     def _start(self, game: WordleGame):
-        pool = difficulty_targets(game.group, game.difficulty)
+        pool = difficulty_targets(game.group, game.difficulty, game.word_length)
         recent = self.recent.get(game.chat_id)
         fresh = [word for word in pool if word not in recent]
         game.target = random.choice(fresh or pool)
@@ -410,6 +432,26 @@ class WordleManager:
             return
         uid, action = query.from_user.id, parts[2]
         async with game.lock:
+            if action == "replay" and game.phase in ("end", "stopped"):
+                if uid != game.owner:
+                    await query.answer("فقط سازنده می‌تواند بازی مجدد را باز کند.", show_alert=True)
+                    return
+                async with self.open_lock:
+                    if self.is_active(game.chat_id):
+                        await query.answer("بازی دیگری فعال است.", show_alert=True)
+                        return
+                    fresh = WordleGame(game.chat_id, game.owner, game.group,
+                                       players={game.owner: game.players[game.owner]},
+                                       message_id=game.message_id, rich=game.rich,
+                                       phase="lobby" if game.group else "setup",
+                                       rounds=game.rounds, difficulty=game.difficulty,
+                                       max_guesses=game.max_guesses, word_length=game.word_length)
+                    self.pending[fresh.token] = fresh
+                    self.results.pop(game.token, None)
+                    self._arm_expiry(query.get_bot(), fresh)
+                await query.answer()
+                await self._edit(query.get_bot(), fresh)
+                return
             if action in ("scores", "prev", "nextpage") and game.phase not in ("end", "stopped"):
                 await query.answer("جدول کامل پس از پایان بازی در دسترس است.", show_alert=True)
                 return
@@ -430,11 +472,19 @@ class WordleManager:
                     self._cancel_expiry(game)
                     game.phase = "stopped"
             elif game.phase in ("lobby", "setup"):
-                if action in {f"diff{key}" for key in DIFFICULTIES} | {"guessless", "guessmore"}:
+                if action in {f"diff{key}" for key in DIFFICULTIES} | {"guessless", "guessmore", "lengthless", "lengthmore", "lengthauto"}:
                     if uid != game.owner:
                         note = "فقط سازنده می‌تواند تنظیمات را تغییر دهد."
                     elif action.startswith("diff"):
                         game.difficulty = action[4:]
+                    elif action.startswith("length"):
+                        lengths = sorted({len(word) for word in DAILY_WORDS})
+                        if action == "lengthauto":
+                            game.word_length = None
+                        else:
+                            index = lengths.index(game.word_length) if game.word_length in lengths else -1
+                            index = min(len(lengths) - 1, max(0, index + (1 if action == "lengthmore" else -1)))
+                            game.word_length = lengths[index]
                     else:
                         change = 1 if action == "guessmore" else -1
                         game.max_guesses = min(MAX_ALLOWED_GUESSES, max(MIN_GUESSES, game.max_guesses + change))

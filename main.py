@@ -12,12 +12,13 @@ import sys
 
 from telegram.ext import Application
 from telegram.request import HTTPXRequest
-from game_ui import send_rich_card, status_html
+from game_ui import send_rich_card, status_html, edit_rich_card, question_rich_html
 
 import config
 import database as db
 from bot import setup_handlers
 from game_engine import engine
+from arcade_game import arcade
 
 # ── Logging ───────────────────────────────────────────────
 
@@ -63,6 +64,27 @@ async def post_init(app: Application) -> None:
 
     engine.on_question = send_question
 
+    async def update_revealed_question(chat_id, question):
+        if not question.message_id:
+            return
+        session = engine.sessions.get(chat_id)
+        if not session:
+            return
+        labels = {"easy": "آسان", "medium": "متوسط", "hard": "سخت"}
+        html = question_rich_html(question, question.question_number, session.total_questions,
+                                  labels.get(question.difficulty, ""))
+        try:
+            if await edit_rich_card(app.bot, chat_id, question.message_id, html, None):
+                return
+            text = question.fallback_text.replace("▫️", "▫️")
+            text = text.rsplit("📝 ", 1)[0] + f"📝 {question.revealed_slots()}\n⏱ ۳۰ ثانیه"
+            await app.bot.edit_message_text(text, chat_id=chat_id, message_id=question.message_id,
+                                            parse_mode="HTML")
+        except Exception as exc:
+            logger.warning("Could not update revealed letters: %s", exc)
+
+    engine.on_reveal = update_revealed_question
+
     async def on_game_end(chat_id: int, player_ids: list[int]) -> None:
         await db.increment_games_played_bulk(player_ids)
         await db.increment_group_games_played(chat_id, player_ids)
@@ -81,6 +103,20 @@ async def post_init(app: Application) -> None:
                 await send_to_chat(chat_id, text)
 
     engine.on_game_end = on_game_end
+
+    async def record_arcade(game) -> None:
+        for uid, name in game.players.items():
+            await db.get_or_create_player(uid, first_name=name)
+            points = game.scores.get(uid, 0)
+            if points:
+                await db.add_score(uid, points)
+            if game.group:
+                await db.update_group_score(game.chat_id, uid, points, correct=points > 0)
+        await db.increment_games_played_bulk(list(game.players))
+        if game.group:
+            await db.increment_group_games_played(game.chat_id, list(game.players))
+
+    arcade.on_complete = record_arcade
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats

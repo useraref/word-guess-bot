@@ -29,8 +29,9 @@ from config import (
     STEALTH_HINT_AFTER_SECONDS,
     STEALTH_MULTIPLIER,
 )
-from word_db import get_word, get_stealth_word, get_clue, verify_guess, Difficulty
+from word_db import get_word, get_stealth_word, get_clue, verify_guess, Difficulty, count_answers
 from recent_words import RecentWords
+from daily_words import display_word
 from game_ui import question_rich_html
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,14 @@ class Question:
     description: str = ""
     timeout: int = QUESTION_TIMEOUT_SECONDS
     attempts: set = field(default_factory=set)
+    revealed: set[int] = field(default_factory=set)
+    message_id: int | None = None
+    fallback_text: str = ""
+
+    def revealed_slots(self) -> str:
+        from word_db import normalise_word
+        return " ".join(letter if i in self.revealed else "▫️"
+                        for i, letter in enumerate(normalise_word(self.original_word)))
 
 
 @dataclass
@@ -120,6 +129,7 @@ class GameSession:
     started_by: Optional[int] = None
     keyboard_owner: Optional[int] = None
     inline_message_id: Optional[str] = None
+    word_length: int | None = None
 
 
 class GameEngine:
@@ -128,6 +138,7 @@ class GameEngine:
         self.recent = RecentWords()
         self.on_update = None
         self.on_question = None
+        self.on_reveal = None
         self.on_game_end = None
         self.on_leaderboard = None
 
@@ -135,11 +146,9 @@ class GameEngine:
         session.last_activity = time.time()
 
     def _get_timeout(self, session):
-        if session.mode == GameMode.BLITZ:
-            return BLITZ_TIMEOUT_SECONDS
         if session.mode == GameMode.STEALTH:
             return STEALTH_TIMEOUT_SECONDS
-        return QUESTION_TIMEOUT_SECONDS
+        return 30
 
     def _get_hint_delay(self, session):
         if session.mode == GameMode.BLITZ:
@@ -155,7 +164,7 @@ class GameEngine:
             return STEALTH_MULTIPLIER
         return 1
 
-    async def start_game(self, chat_id, difficulty=None, started_by=None, mode="normal"):
+    async def start_game(self, chat_id, difficulty=None, started_by=None, mode="normal", word_length=None):
         session = self.get_or_create_session(chat_id)
         if session.phase == GamePhase.PLAYING:
             return False, "⚠️ بازی در حال اجراست!"
@@ -172,6 +181,14 @@ class GameEngine:
         session.phase = GamePhase.PLAYING
         session.mode = game_mode
         session.difficulty = diff
+        session.word_length = word_length
+        session.total_questions = TOTAL_QUESTIONS
+        if word_length:
+            available = count_answers(diff, word_length, stealth=game_mode == GameMode.STEALTH)
+            if available < 1:
+                session.phase = GamePhase.IDLE
+                return False, "برای این طول و سطح واژه‌ای موجود نیست."
+            session.total_questions = min(TOTAL_QUESTIONS, available)
         session.question_number = 0
         session.players.clear()
         session.questions.clear()
@@ -238,12 +255,12 @@ class GameEngine:
         recent = self.recent.get(chat_id)
         if is_stealth:
             original, description, difficulty = get_stealth_word(
-                session.difficulty, exclude=session.used_words, recent=recent
+                session.difficulty, exclude=session.used_words, recent=recent, length=session.word_length
             )
             scrambled = ""
         else:
             original, scrambled, difficulty = get_word(
-                session.difficulty, exclude=session.used_words, recent=recent
+                session.difficulty, exclude=session.used_words, recent=recent, length=session.word_length
             )
         session.used_words.add(original)
         self.recent.remember(chat_id, original)
@@ -291,12 +308,14 @@ class GameEngine:
                 f"{header}"
                 f"📝 {letter_count} حرف\n\n"
                 f"🔤 {scrambled}\n\n"
+                f"📝 {question.revealed_slots()}\n"
                 f"{_timer_emoji(question.timeout)} {question.timeout} ثانیه"
             )
 
+        question.fallback_text = msg
         if self.on_question:
             rich_html = question_rich_html(question, session.question_number, session.total_questions, dl)
-            await self.on_question(chat_id, msg, rich_html)
+            question.message_id = await self.on_question(chat_id, msg, rich_html)
         elif self.on_update:
             await self.on_update(chat_id, msg)
 
@@ -309,8 +328,33 @@ class GameEngine:
             session.question_task = asyncio.create_task(self._question_timeout(chat_id, question.timeout))
 
         hint_delay = self._get_hint_delay(session)
-        if hint_delay > 0:
+        if not is_stealth:
+            session.hint_task = asyncio.create_task(self._reveal_letters(chat_id, question))
+        elif hint_delay > 0:
             session.hint_task = asyncio.create_task(self._send_hint(chat_id, hint_delay, is_stealth))
+
+    async def _reveal_letters(self, chat_id, question):
+        from word_db import normalise_word
+        word = normalise_word(question.original_word)
+        positions = list(range(len(word)))
+        random.shuffle(positions)
+        if positions:
+            other = next((i for i in positions[1:] if word[i] != word[positions[0]]), None)
+            if other is not None:
+                positions.remove(other)
+                positions.insert(1, other)
+        try:
+            for position in positions[:2]:
+                await asyncio.sleep(10)
+                session = self.sessions.get(chat_id)
+                if (not session or session.phase != GamePhase.PLAYING
+                        or session.current_question is not question or question.answered_by is not None):
+                    return
+                question.revealed.add(position)
+                if self.on_reveal:
+                    await self.on_reveal(chat_id, question)
+        except asyncio.CancelledError:
+            return
 
     async def handle_guess(self, chat_id, user_id, username, display_name, guess):
         session = self.sessions.get(chat_id)
@@ -362,7 +406,7 @@ class GameEngine:
             f"✅ <b>آفرین {safe_name}!</b>\n"
             f"⏱️ {elapsed:.1f} ثانیه {speed_icon}\n"
             f"📊 +{total_points} امتیاز (پایه: {base_points} + سرعت: {speed_bonus}){streak_text}\n"
-            f"🔑 کلمه: <b>{question.original_word}</b>"
+            f"🔑 کلمه: <b>{_escape_html(display_word(question.original_word))}</b>"
         )
 
         if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
@@ -428,7 +472,7 @@ class GameEngine:
         question = session.current_question
         if question and question.answered_by is None:
             nbsp = "\u200c"
-            msg = f"⏰ <b>بی{nbsp}اکتیویتی! زمان تمام شد!</b>\n🔑 کلمه: <b>{question.original_word}</b>"
+            msg = f"⏰ <b>بی{nbsp}اکتیویتی! زمان تمام شد!</b>\n🔑 کلمه: <b>{_escape_html(display_word(question.original_word))}</b>"
             if self.on_update:
                 await self.on_update(chat_id, msg)
             for p in session.players.values():
@@ -447,7 +491,7 @@ class GameEngine:
         question = session.current_question
         if not question or question.answered_by is not None or getattr(question, '_answered', False):
             return
-        msg = f"⏰ <b>زمان تمام شد!</b>\n🔑 کلمه صحیح: <b>{question.original_word}</b>\n😔 کسی جواب نداد!"
+        msg = f"⏰ <b>زمان تمام شد!</b>\n🔑 کلمه صحیح: <b>{_escape_html(display_word(question.original_word))}</b>\n😔 کسی جواب نداد!"
         if self.on_update:
             await self.on_update(chat_id, msg)
         for p in session.players.values():

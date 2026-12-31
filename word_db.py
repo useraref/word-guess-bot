@@ -6,7 +6,7 @@ from functools import lru_cache
 from enum import Enum
 
 from word_content import CONTENT, BY_WORD
-from persian_lexicon import load_words
+from daily_words import DAILY_WORDS
 
 
 class Difficulty(str, Enum):
@@ -85,42 +85,57 @@ def scramble(word: str, *, rng: random.Random | None = None) -> str:
     return " • ".join(chars)
 
 
-def _choose(difficulty: Difficulty | None, exclude: set[str] | None, recent=None):
+def _choose(difficulty: Difficulty | None, exclude: set[str] | None, recent=None, length=None):
     pool = [(entry, d) for d in Difficulty if difficulty is None or d == difficulty
-            for entry in CONTENT[d.value]]
+            for entry in CONTENT[d.value]
+            if length is None or len(normalise_word(entry[0])) == length]
+    if not pool:
+        raise ValueError("No riddles for this length and difficulty")
     fresh = [(entry, d) for entry, d in pool if entry[0] not in (exclude or set())]
     unseen = [(entry, d) for entry, d in fresh if entry[0] not in (recent or ())]
     return random.choice(unseen or fresh or pool)
 
 
-def get_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None):
+def get_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None, length=None):
     level = difficulty or random.choice(tuple(Difficulty))
-    common = _scramble_pool(level, False)
-    extended = _scramble_pool(level, True)
-    use_extended = level != Difficulty.EASY and random.random() < (0.3 if level == Difficulty.HARD else 0.15)
-    pool = extended if use_extended and extended else common
+    common = _scramble_pool(level, length)
+    pool = common
     fresh = [word for word in pool if word not in (exclude or ()) and word not in (recent or ())]
-    if not fresh:
-        fresh = [word for word in common if word not in (exclude or ()) and word not in (recent or ())]
     if not fresh:
         fresh = [word for word in pool if word not in (exclude or ())]
     word = random.choice(fresh or pool)
     return word, scramble(word), level
 
 
-@lru_cache(maxsize=6)
-def _scramble_pool(level: Difficulty, extended: bool) -> tuple[str, ...]:
+@lru_cache(maxsize=24)
+def _scramble_pool(level: Difficulty, length=None) -> tuple[str, ...]:
     low, high = {Difficulty.EASY: (3, 4), Difficulty.MEDIUM: (5, 6),
                  Difficulty.HARD: (7, 9)}[level]
-    words = load_words("upc") if extended else (
-        load_words("common") | frozenset(normalise_word(w) for w in BY_WORD
-                                          if not any(ch.isspace() for ch in w)))
-    return tuple(sorted(w for w in words if low <= len(w) <= high and len(set(w)) > 1))
+    return tuple(sorted(w for w in DAILY_WORDS
+                        if (len(w) == length if length else low <= len(w) <= high)
+                        and len(set(w)) > 1))
 
 
-def get_stealth_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None):
-    entry, level = _choose(difficulty, exclude, recent)
+def get_stealth_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None, length=None):
+    entry, level = _choose(difficulty, exclude, recent, length)
     return entry[0], entry[3], level
+
+
+def available_lengths(difficulty: Difficulty | None, stealth=False) -> tuple[int, ...]:
+    if stealth:
+        return tuple(sorted({len(normalise_word(entry[0]))
+                             for level in Difficulty if difficulty is None or level == difficulty
+                             for entry in CONTENT[level.value]
+                             if 3 <= len(normalise_word(entry[0])) <= 9}))
+    return tuple(sorted({len(word) for word in DAILY_WORDS}))
+
+
+def count_answers(difficulty: Difficulty | None, length: int, stealth=False) -> int:
+    if stealth:
+        return len({normalise_word(entry[0])
+                    for level in Difficulty if difficulty is None or level == difficulty
+                    for entry in CONTENT[level.value] if len(normalise_word(entry[0])) == length})
+    return sum(len(word) == length for word in DAILY_WORDS)
 
 
 def get_clue(word: str, number: int = 0) -> str | None:

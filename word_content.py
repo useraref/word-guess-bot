@@ -38,8 +38,8 @@ from extra_riddles import MEDIUM as EXTRA_MEDIUM, WORDPLAY, LOGIC, HARD as EXTRA
 from puzzle_riddles import WORD_PUZZLES, REASONING, DOUBLE_MEANING
 
 # Reassign straightforward clues and factual definitions to a suitable level.
-hard_words = {"سکوت", "اسم", "نخود", "سرکه", "آلاله", "پارکور", "فارسی"}
-easy_words = {"خواب", "پژواک", "دستکش", "نامه", "تقویم", "گلاب"}
+hard_words = {"آلاله"}
+easy_words = {"خواب", "پژواک", "دستکش", "نامه", "تقویم", "گلاب", "گلدان", "ترازو", "دوربین", "طناب"}
 old_hard = CONTENT["hard"]
 CONTENT["hard"] = []
 for entry in old_hard:
@@ -53,5 +53,12 @@ for level, entries in (("medium", EXTRA_MEDIUM + WORD_PUZZLES + LOGIC + EXTRA_HA
         if entry[0] not in seen:
             CONTENT[level].append(entry)
             seen.add(entry[0])
+
+# Remove specialist terms and clues requiring subject knowledge.
+specialist = {"مدار", "طول جغرافیایی", "عرض جغرافیایی", "تعادل", "بازتاب",
+              "چگالی", "میعان", "تصعید", "فانوسقه", "چراغدان", "پارکور",
+              "دوات", "ماسوره", "شبستان", "سایه‌روشن"}
+for level in CONTENT:
+    CONTENT[level] = [entry for entry in CONTENT[level] if entry[0] not in specialist]
 
 BY_WORD = {entry[0]: entry for entries in CONTENT.values() for entry in entries}
