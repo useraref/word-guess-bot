@@ -1,8 +1,8 @@
 """Reaction and memory games using a single editable Telegram message."""
 import asyncio
 import logging
-import random
 import time
+from random import SystemRandom
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from html import escape
@@ -26,6 +26,7 @@ LEVELS = {
 }
 MAX_PLAYERS = 6
 ROUNDS = 5
+SECURE_RANDOM = SystemRandom()
 
 
 @dataclass
@@ -37,7 +38,7 @@ class ArcadeGame:
     group: bool
     players: dict[int, str]
     difficulty: str = "medium"
-    token: str = field(default_factory=lambda: uuid4().hex[:10])
+    token: str = field(default_factory=lambda: uuid4().hex)
     phase: str = "lobby"
     round: int = 0
     turn_index: int = 0
@@ -53,6 +54,7 @@ class ArcadeGame:
     processed_actions: set[tuple[int, str]] = field(default_factory=set)
     score_saved: bool = False
     response_started: dict[int, float] = field(default_factory=dict)
+    reaction_place: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def mention(self, uid):
@@ -76,12 +78,14 @@ class ArcadeGame:
                 lines.append(self.result)
             if self.group:
                 lines.append("👥 " + "، ".join(self.mention(uid) for uid in self.players))
-                if self.phase not in ("end", "stopped", "between"):
+                if self.mode == "reaction" and self.phase in ("wait", "reaction"):
+                    lines.append("⚡ همه‌ی بازیکنان هم‌زمان رقابت می‌کنند.")
+                elif self.phase not in ("end", "stopped", "between"):
                     lines.append(f"👉 نوبت {self.mention(self.turn_user)}")
             if self.phase == "wait":
                 lines.append("⏳ آماده باشید، منتظر علامت بمانید.")
             elif self.phase == "reaction":
-                lines.append(f"⚡ سریع بزنید · {self.sequence[0]}")
+                lines.append(f"⚡ سریع بزنید · {self.sequence[0]} · پاسخ‌ها {len(self.finished)}/{len(self.players)}")
             elif self.phase == "show":
                 lines += ["🧠 ترتیب را به خاطر بسپارید.", "　".join(self.sequence)]
             elif self.phase == "memory":
@@ -214,17 +218,18 @@ class ArcadeManager:
         game.finished.clear()
         game.response_started.clear()
         game.processed_actions.clear()
+        game.reaction_place = 0
         game.result = ""
         if game.mode == "reaction":
             game.phase = "wait"
-            game.choices = random.sample(SYMBOLS, LEVELS[game.difficulty][1])
-            game.sequence = [random.choice(game.choices)]
-            self._later(bot, game, random.uniform(2, 5), "wait", self._show_reaction)
+            game.choices = SECURE_RANDOM.sample(SYMBOLS, LEVELS[game.difficulty][1])
+            game.sequence = [SECURE_RANDOM.choice(game.choices)]
+            self._later(bot, game, SECURE_RANDOM.uniform(2, 5), "wait", self._show_reaction)
         else:
             game.phase = "show"
             _, count, _, length, show_time, _ = LEVELS[game.difficulty]
-            game.choices = random.sample(SYMBOLS, count)
-            game.sequence = random.sample(game.choices, min(length + (game.round - 1) // 2, count))
+            game.choices = SECURE_RANDOM.sample(SYMBOLS, count)
+            game.sequence = SECURE_RANDOM.sample(game.choices, min(length + (game.round - 1) // 2, count))
             self._later(bot, game, show_time, "show", self._show_memory)
 
     async def _show_reaction(self, bot, game):
@@ -258,6 +263,9 @@ class ArcadeManager:
         await self._try_edit(bot, game)
 
     async def _round_timeout(self, bot, game):
+        if game.mode == "reaction":
+            await self._finish_round(bot, game, "⏱ زمان واکنش تمام شد.")
+            return
         await self._finish_turn(bot, game, "⏱ زمان نوبت تمام شد.")
 
     async def _finish_turn(self, bot, game, result):
@@ -368,7 +376,7 @@ class ArcadeManager:
                     return
                 finished_before = len(game.finished)
                 index = int(action[1:])
-                if (uid not in game.players or (game.group and uid != game.turn_user)
+                if (uid not in game.players or (game.group and game.mode == "memory" and uid != game.turn_user)
                         or uid in game.finished or index >= len(game.choices)):
                     note, changed = "امکان ثبت پاسخ نیست.", False
                 else:
@@ -379,18 +387,22 @@ class ArcadeManager:
                     if game.phase == "memory" and game.progress.get(uid, 0) == 0:
                         game.response_started[uid] = time.monotonic()
                     if game.phase == "reaction":
-                        if symbol == game.sequence[0]:
-                            game.scores[uid] = game.scores.get(uid, 0) + 50
-                            await query.answer("درست بود! +۵۰")
-                            elapsed = time.monotonic() - game.opened_at if game.opened_at is not None else 0
-                            await self._finish_turn(bot, game, f"✅ {game.mention(uid)} درست پاسخ داد · {elapsed:.2f} ثانیه")
-                            return
                         game.finished.add(uid)
-                        note = "پاسخ اشتباه بود."
-                        if game.group:
+                        if symbol == game.sequence[0]:
+                            points = max(5, 50 - game.reaction_place * 10)
+                            game.reaction_place += 1
+                            game.scores[uid] = game.scores.get(uid, 0) + points
+                            elapsed = time.monotonic() - game.opened_at if game.opened_at is not None else 0
+                            note = f"درست بود! +{points} · {elapsed:.2f} ثانیه"
+                        else:
+                            note = "پاسخ اشتباه بود."
+                        if len(game.finished) == len(game.players):
                             await query.answer(note)
-                            await self._finish_turn(bot, game, f"❌ پاسخ {game.mention(uid)} نادرست بود.")
+                            await self._finish_round(bot, game, "✅ همه پاسخ دادند.")
                             return
+                        await query.answer(note)
+                        await self._try_edit(bot, game)
+                        return
                     else:
                         pos = game.progress.get(uid, 0)
                         if symbol != game.sequence[pos]:

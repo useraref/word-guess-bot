@@ -2,11 +2,14 @@
 
 import asyncio
 import logging
-import random
+from random import SystemRandom
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from html import escape
+from types import SimpleNamespace
 from uuid import uuid4
+
+random = SimpleNamespace(choice=SystemRandom().choice)
 
 from telegram import InlineKeyboardMarkup as Keyboard
 from telegram.error import BadRequest, TelegramError
@@ -80,7 +83,7 @@ class WordleGame:
     owner: int
     group: bool
     players: dict[int, str] = field(default_factory=dict)
-    token: str = field(default_factory=lambda: uuid4().hex[:10])
+    token: str = field(default_factory=lambda: uuid4().hex)
     message_id: int = 0
     rich: bool = False
     phase: str = "lobby"
