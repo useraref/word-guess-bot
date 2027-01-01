@@ -119,8 +119,7 @@ async def _channel_member(ctx, user_id: int) -> bool | None:
     if _CHANNEL_CACHE.get(user_id, 0) > now:
         return True
     try:
-        channel = config.REQUIRED_CHANNEL
-        channel_id = int(channel) if channel.lstrip("-").isdigit() else channel
+        channel_id = config.required_channel_id()
         member = await ctx.bot.get_chat_member(channel_id, user_id)
     except Exception as exc:
         logger.warning("Could not verify required channel membership for %s: %s", user_id, exc)
@@ -159,7 +158,7 @@ async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     _GATE_NOTICE_AT[key] = now
     text = ("برای بازی فقط یک بار در کانال عضو شو و «بررسی عضویت» را بزن؛ بعدش می‌توانی برگردی و بازی کنی."
             if allowed is False else
-            "الان نتوانستم عضویت کانال را بررسی کنم. کمی بعد دوباره امتحان کن.")
+            "بررسی عضویت از تلگرام پاسخ نگرفت. مدیر باید ربات را در کانال ادمین کند و مقدار REQUIRED_CHANNEL را در .env بررسی کند؛ بعد دوباره «بررسی عضویت» را بزن.")
     try:
         if query and query.message:
             await query.message.reply_text(text, reply_markup=_channel_gate_keyboard())
@@ -184,7 +183,10 @@ async def channel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
     elif allowed is False:
         await query.answer("هنوز عضویت کانال تأیید نشد.", show_alert=True)
     else:
-        await query.answer("الان امکان بررسی نیست؛ کمی بعد دوباره امتحان کن.", show_alert=True)
+        await query.answer(
+            "تلگرام نتوانست عضویت را بررسی کند. ربات باید ادمین کانال باشد و REQUIRED_CHANNEL درست تنظیم شده باشد.",
+            show_alert=True,
+        )
 
 
 def _get_chat_id(query) -> int | None:

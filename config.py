@@ -68,3 +68,14 @@ ADMIN_IDS: list[int] = [
 # Optional play gate. Use @channelusername or a numeric Telegram channel ID.
 REQUIRED_CHANNEL = os.environ.get("REQUIRED_CHANNEL", "").strip()
 REQUIRED_CHANNEL_URL = os.environ.get("REQUIRED_CHANNEL_URL", "").strip()
+
+
+def required_channel_id() -> str | int:
+    """Return a Telegram chat reference from a username, URL, or numeric ID."""
+    value = REQUIRED_CHANNEL.strip()
+    if value.startswith(("https://t.me/", "http://t.me/", "t.me/")):
+        parsed = urlsplit(value if "://" in value else f"https://{value}")
+        value = parsed.path.strip("/").split("/", 1)[0]
+    if value and not value.startswith("@") and not value.lstrip("-").isdigit():
+        value = f"@{value}"
+    return int(value) if value.lstrip("-").isdigit() else value

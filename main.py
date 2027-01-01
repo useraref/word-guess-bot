@@ -45,6 +45,19 @@ async def post_init(app: Application) -> None:
     app.bot_data["maintenance"] = await db.get_setting("maintenance", "off") == "on"
     if not config.REQUIRED_CHANNEL:
         logger.warning("REQUIRED_CHANNEL is empty; the channel membership gate is disabled")
+    else:
+        try:
+            bot_member = await app.bot.get_chat_member(config.required_channel_id(), app.bot.id)
+            if str(bot_member.status) not in {"administrator", "creator", "owner"}:
+                logger.error(
+                    "Channel gate cannot verify users: bot is not an administrator of REQUIRED_CHANNEL=%s",
+                    config.REQUIRED_CHANNEL,
+                )
+        except TelegramError as exc:
+            logger.error(
+                "Channel gate setup failed for REQUIRED_CHANNEL=%s. Check the channel reference and make the bot an admin: %s",
+                config.REQUIRED_CHANNEL, exc,
+            )
     await history_store.initialize()
     engine.recent.attach(history_store, "words")
     wordle.recent.attach(history_store, "wordle")
