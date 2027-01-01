@@ -76,6 +76,19 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await database.close()
 
+    async def test_channel_gate_prompts_can_be_removed_after_private_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", str(Path(directory) / "gate.db")):
+                await database.init_db()
+                try:
+                    await database.save_channel_gate_prompt(22, -1001, 501)
+                    await database.save_channel_gate_prompt(22, -1002, 502)
+                    self.assertEqual(set(await database.get_channel_gate_prompts(22)), {(-1001, 501), (-1002, 502)})
+                    await database.clear_channel_gate_prompts(22)
+                    self.assertEqual(await database.get_channel_gate_prompts(22), [])
+                finally:
+                    await database.close()
+
     def test_curated_answers_include_golab(self):
         self.assertIn("گلاب", DAILY_WORDS)
 

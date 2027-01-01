@@ -161,6 +161,16 @@ def _group_gate_markup(ctx) -> InlineKeyboardMarkup:
     ]])
 
 
+async def _delete_group_gate_prompts(user_id: int, ctx) -> None:
+    prompts = await db.get_channel_gate_prompts(user_id)
+    for chat_id, message_id in prompts:
+        try:
+            await ctx.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramError as exc:
+            logger.info("Could not delete channel gate prompt %s in %s: %s", message_id, chat_id, exc)
+    await db.clear_channel_gate_prompts(user_id)
+
+
 async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     if not config.REQUIRED_CHANNEL:
         return True
@@ -176,6 +186,7 @@ async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         if private_started and channel_verified:
             allowed = await _channel_member(ctx, user.id)
             if allowed is True:
+                await _delete_group_gate_prompts(user.id, ctx)
                 return True
         else:
             allowed = False
@@ -187,6 +198,7 @@ async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
             if allowed is True:
                 await db.mark_channel_verified(user.id)
                 await _grant_channel_join_rewards(user, ctx)
+                await _delete_group_gate_prompts(user.id, ctx)
                 return True
     key = (chat.id if chat else 0, user.id)
     now = time.monotonic()
@@ -219,9 +231,13 @@ async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         keyboard = _group_gate_markup(ctx)
     try:
         if query and query.message:
-            await query.message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
+            sent = await query.message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
         elif update.effective_message:
-            await update.effective_message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
+            sent = await update.effective_message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
+        else:
+            sent = None
+        if not is_private and sent and chat:
+            await db.save_channel_gate_prompt(user.id, chat.id, sent.message_id)
     except TelegramError as exc:
         logger.info("Could not show channel gate to user %s: %s", user.id, exc)
     return False
@@ -235,6 +251,7 @@ async def channel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
         await db.mark_private_started(user.id)
         await db.mark_channel_verified(user.id)
         rewarded = await _grant_channel_join_rewards(user, ctx)
+        await _delete_group_gate_prompts(user.id, ctx)
         await query.answer("عضویت تأیید شد ✅")
         if query.message:
             try:

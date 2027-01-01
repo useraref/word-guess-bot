@@ -109,6 +109,14 @@ CREATE TABLE IF NOT EXISTS channel_verified_users (
     verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS channel_gate_prompts (
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(user_id, chat_id, message_id)
+);
+
 """
 
 # Persistent connection
@@ -303,6 +311,29 @@ async def has_channel_verified(user_id: int) -> bool:
 async def mark_channel_verified(user_id: int) -> None:
     db = await _get_db()
     await db.execute("INSERT OR IGNORE INTO channel_verified_users(user_id) VALUES (?)", (user_id,))
+    await db.commit()
+
+
+async def save_channel_gate_prompt(user_id: int, chat_id: int, message_id: int) -> None:
+    db = await _get_db()
+    await db.execute(
+        "INSERT OR IGNORE INTO channel_gate_prompts(user_id, chat_id, message_id) VALUES (?, ?, ?)",
+        (user_id, chat_id, message_id),
+    )
+    await db.commit()
+
+
+async def get_channel_gate_prompts(user_id: int) -> list[tuple[int, int]]:
+    db = await _get_db()
+    rows = await db.execute_fetchall(
+        "SELECT chat_id, message_id FROM channel_gate_prompts WHERE user_id=?", (user_id,),
+    )
+    return [(int(row[0]), int(row[1])) for row in rows]
+
+
+async def clear_channel_gate_prompts(user_id: int) -> None:
+    db = await _get_db()
+    await db.execute("DELETE FROM channel_gate_prompts WHERE user_id=?", (user_id,))
     await db.commit()
 
 
