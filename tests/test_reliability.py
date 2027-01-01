@@ -49,11 +49,23 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(await record_match("wordle:1", -1, {1: "A", 2: "B"}, {1: 20}))
                     stats = await database.get_player_stats(1)
                     self.assertEqual((stats["score"], stats["games_played"]), (20, 1))
-                    self.assertEqual(stats["coins"], 5 + 50)
+                    self.assertEqual(stats["coins"], 5 + 20)
                     copy = str(Path(directory) / "copy.db")
                     snapshot(path, copy)
                     with closing(sqlite3.connect(copy)) as connection:
                         self.assertEqual(connection.execute("SELECT score FROM players WHERE user_id=1").fetchone()[0], 20)
+                finally:
+                    await database.close()
+
+    async def test_new_player_referral_is_paid_once_only_for_supported_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", str(Path(directory) / "referrals.db")):
+                await database.init_db()
+                try:
+                    self.assertTrue(await database.claim_referral_reward(1, 2, "wordle", -1, "Ali", "New"))
+                    self.assertEqual((await database.get_player_stats(1))["coins"], 30)
+                    self.assertFalse(await database.claim_referral_reward(3, 2, "reaction", -2, "B", "New"))
+                    self.assertFalse(await database.claim_referral_reward(4, 5, "normal", -3, "C", "Other"))
                 finally:
                     await database.close()
 

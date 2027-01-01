@@ -43,6 +43,8 @@ async def post_init(app: Application) -> None:
     """Called after the Application is initialized."""
     await db.init_db()
     app.bot_data["maintenance"] = await db.get_setting("maintenance", "off") == "on"
+    if not config.REQUIRED_CHANNEL:
+        logger.warning("REQUIRED_CHANNEL is empty; the channel membership gate is disabled")
     await history_store.initialize()
     engine.recent.attach(history_store, "words")
     wordle.recent.attach(history_store, "wordle")
@@ -144,29 +146,46 @@ async def post_init(app: Application) -> None:
 
     wordle.on_hint = buy_wordle_hint
 
-    async def report_word(game, user_id: int) -> bool:
-        reporter = game.players.get(user_id, "بازیکن")
-        await db.get_or_create_player(user_id, "", reporter)
-        report_id, created = await db.create_word_report(
-            user_id, game.chat_id, game.target, game.token,
+    async def reward_first_time_join(owner_id: int, joined_id: int, owner_name: str,
+                                     joined_name: str, mode: str, chat_id: int) -> None:
+        await db.get_or_create_player(owner_id, "", owner_name)
+        await db.get_or_create_player(joined_id, "", joined_name)
+        rewarded = await db.claim_referral_reward(
+            owner_id, joined_id, mode, chat_id, owner_name, joined_name,
         )
-        if created:
-            notice = (
-                "🚩 گزارش کلمه‌ی وردل\n"
-                f"شناسه گزارش: {report_id}\n"
-                f"کلمه: {game.target}\n"
-                f"گزارش‌دهنده: {reporter} (ID: {user_id})\n"
-                f"گفتگو: {game.chat_id}\n"
-                f"سطح: {game.difficulty} | دور: {game.round_number}/{game.rounds}"
+        if not rewarded:
+            return
+        try:
+            await app.bot.send_message(
+                owner_id,
+                f"🎁 {joined_name} که اولین بازی‌اش بود به بازی تو پیوست؛ ۱۰ سکه جایزه گرفتی!",
             )
-            for admin_id in config.ADMIN_IDS:
-                try:
-                    await app.bot.send_message(admin_id, notice)
-                except TelegramError as exc:
-                    logger.warning("Could not notify admin %s about word report: %s", admin_id, exc)
-        return created
+        except TelegramError as exc:
+            logger.info("Referral reward recorded but owner DM failed (%s): %s", owner_id, exc)
+            try:
+                await app.bot.send_message(
+                    chat_id,
+                    f"🎁 {owner_name} برای پیوستن بازیکن تازه ۱۰ سکه جایزه گرفت. برای دریافت پیام خصوصی، یک‌بار ربات را /start کن.",
+                )
+            except TelegramError:
+                logger.info("Could not show referral fallback in chat %s", chat_id)
 
-    wordle.on_report = report_word
+    async def reward_wordle_join(game, joined_id: int) -> None:
+        if game.group:
+            await reward_first_time_join(
+                game.owner, joined_id, game.players.get(game.owner, "سازنده"),
+                game.players.get(joined_id, "بازیکن"), "wordle", game.chat_id,
+            )
+
+    async def reward_arcade_join(game, joined_id: int) -> None:
+        if game.group and game.mode in {"memory", "reaction"}:
+            await reward_first_time_join(
+                game.owner, joined_id, game.players.get(game.owner, "سازنده"),
+                game.players.get(joined_id, "بازیکن"), game.mode, game.chat_id,
+            )
+
+    wordle.on_join = reward_wordle_join
+    arcade.on_join = reward_arcade_join
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
@@ -183,7 +202,6 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "منوی واژه‌لند"),
             BotCommand("wordle", "بازی وردل فارسی"),
             BotCommand("coins", "موجودی سکه"),
-            BotCommand("admin", "پنل مدیریت"),
             BotCommand("done", "پایان بازی"),
         ]
         await app.bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())

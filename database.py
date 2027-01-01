@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS players (
     username   TEXT,
     first_name TEXT,
     score      INTEGER DEFAULT 0,
-    coins      INTEGER DEFAULT 50,
+    coins      INTEGER DEFAULT 20,
     games_played INTEGER DEFAULT 0,
     wins       INTEGER DEFAULT 0,
     correct_answers INTEGER DEFAULT 0,
@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS word_reports (
     chat_id    INTEGER NOT NULL,
     word       TEXT NOT NULL,
     game_token TEXT NOT NULL,
+    report_kind TEXT NOT NULL DEFAULT 'wordle',
+    details    TEXT NOT NULL DEFAULT '',
     status     TEXT NOT NULL DEFAULT 'open',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     resolved_at TIMESTAMP
@@ -76,6 +78,14 @@ CREATE TABLE IF NOT EXISTS word_reports (
 CREATE TABLE IF NOT EXISTS bot_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS referral_rewards (
+    referred_id INTEGER PRIMARY KEY,
+    referrer_id INTEGER NOT NULL,
+    mode        TEXT NOT NULL,
+    chat_id     INTEGER NOT NULL,
+    rewarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 """
@@ -109,11 +119,17 @@ async def init_db() -> None:
         ("best_streak", "ALTER TABLE players ADD COLUMN best_streak INTEGER DEFAULT 0"),
         ("correct_answers", "ALTER TABLE players ADD COLUMN correct_answers INTEGER DEFAULT 0"),
         ("wins", "ALTER TABLE players ADD COLUMN wins INTEGER DEFAULT 0"),
-        ("coins", "ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 50"),
+        ("coins", "ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 20"),
     ]
     for col, sql in migrations:
         if col not in existing_cols:
             await db.execute(sql)
+    cursor = await db.execute("PRAGMA table_info(word_reports)")
+    report_cols = {row[1] for row in await cursor.fetchall()}
+    if "report_kind" not in report_cols:
+        await db.execute("ALTER TABLE word_reports ADD COLUMN report_kind TEXT NOT NULL DEFAULT 'wordle'")
+    if "details" not in report_cols:
+        await db.execute("ALTER TABLE word_reports ADD COLUMN details TEXT NOT NULL DEFAULT ''")
     await db.commit()
 
 
@@ -210,15 +226,16 @@ async def get_bot_stats() -> dict:
             "open_reports": int(reports[0][0]), "games": int(games[0][0])}
 
 
-async def create_word_report(reporter_id: int, chat_id: int, word: str, game_token: str) -> tuple[int, bool]:
+async def create_word_report(reporter_id: int, chat_id: int, word: str, game_token: str,
+                             report_kind: str = "wordle", details: str = "") -> tuple[int, bool]:
     db = await _get_db()
     cursor = await db.execute(
-        """INSERT INTO word_reports (reporter_id, chat_id, word, game_token)
-           SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+        """INSERT INTO word_reports (reporter_id, chat_id, word, game_token, report_kind, details)
+           SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
              SELECT 1 FROM word_reports
              WHERE reporter_id = ? AND word = ? AND status = 'open'
            )""",
-        (reporter_id, chat_id, word, game_token, reporter_id, word),
+        (reporter_id, chat_id, word, game_token, report_kind, details, reporter_id, word),
     )
     await db.commit()
     if cursor.rowcount == 1:
@@ -230,20 +247,59 @@ async def create_word_report(reporter_id: int, chat_id: int, word: str, game_tok
     return int(row[0][0]), False
 
 
-async def get_word_reports(limit: int = 10, status: str = "open") -> list[dict]:
+async def claim_referral_reward(referrer_id: int, referred_id: int, mode: str, chat_id: int,
+                                referrer_name: str = "بازیکن", referred_name: str = "بازیکن") -> bool:
+    if referrer_id == referred_id or mode not in {"wordle", "memory", "reaction"}:
+        return False
+    async with aiosqlite.connect(DB_PATH) as connection:
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            await connection.execute(
+                "INSERT OR IGNORE INTO players(user_id, username, first_name) VALUES (?, '', ?)",
+                (referrer_id, referrer_name),
+            )
+            await connection.execute(
+                "INSERT OR IGNORE INTO players(user_id, username, first_name) VALUES (?, '', ?)",
+                (referred_id, referred_name),
+            )
+            cursor = await connection.execute(
+                "SELECT games_played FROM players WHERE user_id = ?", (referred_id,),
+            )
+            row = await cursor.fetchone()
+            if not row or row[0] > 0:
+                await connection.rollback()
+                return False
+            cursor = await connection.execute(
+                "INSERT OR IGNORE INTO referral_rewards(referred_id, referrer_id, mode, chat_id) "
+                "VALUES (?, ?, ?, ?)", (referred_id, referrer_id, mode, chat_id),
+            )
+            if not cursor.rowcount:
+                await connection.rollback()
+                return False
+            await connection.execute("UPDATE players SET coins = coins + 10 WHERE user_id = ?", (referrer_id,))
+            await connection.commit()
+            return True
+        except BaseException:
+            await connection.rollback()
+            raise
+
+
+async def get_word_reports(limit: int = 10, status: str = "open", offset: int = 0) -> list[dict]:
     db = await _get_db()
     rows = await db.execute_fetchall(
-        "SELECT * FROM word_reports WHERE status = ? ORDER BY report_id DESC LIMIT ?",
-        (status, limit),
+        "SELECT * FROM word_reports WHERE status = ? ORDER BY report_id DESC LIMIT ? OFFSET ?",
+        (status, limit, max(0, offset)),
     )
     return [_row_to_dict(row) for row in rows]
 
 
-async def resolve_word_report(report_id: int) -> bool:
+async def resolve_word_report(report_id: int, resolution: str = "reviewed") -> bool:
+    if resolution not in {"reviewed", "fixed", "valid"}:
+        raise ValueError("Unsupported report resolution")
     db = await _get_db()
     cursor = await db.execute(
-        "UPDATE word_reports SET status = 'reviewed', resolved_at = CURRENT_TIMESTAMP "
-        "WHERE report_id = ? AND status = 'open'", (report_id,),
+        "UPDATE word_reports SET status = ?, resolved_at = CURRENT_TIMESTAMP "
+        "WHERE report_id = ? AND status = 'open'", (resolution, report_id),
     )
     await db.commit()
     return cursor.rowcount == 1

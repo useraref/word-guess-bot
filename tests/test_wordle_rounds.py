@@ -25,9 +25,11 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
              patch("wordle_game.random.choice", side_effect=["گلاب", "چتر", "گلاب"]):
             await manager.open(None, -1, 1, "A", True)
             game = next(iter(manager.pending.values()))
+            manager.on_join = AsyncMock()
             async def act(uid, action):
                 await manager.callback(self.query(game, uid, action))
             await act(2, "join")
+            manager.on_join.assert_awaited_once_with(game, 2)
             await act(2, "round1")
             self.assertEqual(game.rounds, 3)
             await act(1, "round1")
@@ -82,21 +84,19 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(game.scores[1], 250)
             self.assertEqual(game.phase, "end")
 
-    async def test_wordle_hint_costs_once_per_round_and_reports(self):
+    async def test_wordle_hints_can_be_bought_until_letters_are_revealed(self):
         manager = WordleManager()
         with patch("wordle_game.send_rich_card", AsyncMock(return_value=7)), \
              patch.object(manager, "_edit", AsyncMock()):
             await manager.open(None, 1, 1, "A", False)
             game = next(iter(manager.pending.values()))
             manager.on_hint = AsyncMock(return_value=True)
-            manager.on_report = AsyncMock(return_value=True)
             await manager.callback(self.query(game, 1, "round1"))
             await manager.callback(self.query(game, 1, "start"))
             await manager.callback(self.query(game, 1, "hint"))
             self.assertEqual(len(game.revealed_positions), 1)
             manager.on_hint.assert_awaited_once_with(game, 1)
             await manager.callback(self.query(game, 1, "hint"))
-            manager.on_hint.assert_awaited_once()
+            self.assertEqual(len(game.revealed_positions), 2)
+            self.assertEqual(manager.on_hint.await_count, 2)
             await manager.stop(None, 1, 1)
-            await manager.callback(self.query(game, 1, "report"))
-            manager.on_report.assert_awaited_once_with(game, 1)

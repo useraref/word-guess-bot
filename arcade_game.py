@@ -122,6 +122,7 @@ class ArcadeManager:
         self.results = OrderedDict()
         self.open_lock = asyncio.Lock()
         self.on_complete = None
+        self.on_join = None
 
     def is_active(self, chat_id):
         return chat_id in self.games
@@ -341,6 +342,11 @@ class ArcadeManager:
             elif game.phase == "lobby":
                 if action == "join" and uid not in game.players and len(game.players) < MAX_PLAYERS:
                     game.players[uid] = query.from_user.first_name or "بازیکن"
+                    if self.on_join:
+                        try:
+                            await self.on_join(game, uid)
+                        except Exception:
+                            logger.exception("Arcade join reward failed")
                 elif action == "leave" and uid != game.owner:
                     game.players.pop(uid, None)
                 elif action == "start" and uid == game.owner and len(game.players) >= 2:

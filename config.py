@@ -64,3 +64,7 @@ RANK_TITLES = {
 ADMIN_IDS: list[int] = [
     int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()
 ]
+
+# Optional play gate. Use @channelusername or a numeric Telegram channel ID.
+REQUIRED_CHANNEL = os.environ.get("REQUIRED_CHANNEL", "").strip()
+REQUIRED_CHANNEL_URL = os.environ.get("REQUIRED_CHANNEL_URL", "").strip()

@@ -23,6 +23,7 @@ class ArcadeTests(unittest.IsolatedAsyncioTestCase):
         self.manager = ArcadeManager()
         self.manager._edit = AsyncMock()
         self.manager.on_complete = AsyncMock()
+        self.manager.on_join = AsyncMock()
         self.created = []
 
     async def asyncTearDown(self):
@@ -44,6 +45,7 @@ class ArcadeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reaction_owner_and_first_correct(self):
         game = await self.group_game("reaction")
+        self.manager.on_join.assert_awaited_once_with(game, 2)
         self.assertTrue(self.manager.is_active(-1))
         await self.manager.callback(query(game, 2, "stop"))
         self.assertEqual(game.phase, "wait")
