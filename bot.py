@@ -13,6 +13,8 @@ import time
 from telegram import (
     Update,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from telegram.ext import (
     Application,
@@ -341,21 +343,29 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _is_group(update) and ctx.args == ["wordle"]:
         await cmd_wordle(update, ctx)
         return
+    if not await _ensure_channel_member(update, ctx):
+        return
     user = update.effective_user
     await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
     if await send_rich_card(ctx.bot, update.effective_chat.id,
                             welcome_html(_display_name(user)), _private_main_menu()) is not None:
+        if _is_admin(user.id) and update.effective_chat.type == "private":
+            await update.effective_message.reply_text(
+                "🛠 ابزار مدیریت", reply_markup=_admin_reply_keyboard()
+            )
         return
     await update.message.reply_text(
         _private_main_menu_text(user), parse_mode=PARSE, reply_markup=_private_main_menu()
     )
+    if _is_admin(user.id) and update.effective_chat.type == "private":
+        await update.effective_message.reply_text(
+            "🛠 ابزار مدیریت", reply_markup=_admin_reply_keyboard()
+        )
 
 
 async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _maintenance(ctx):
         await update.effective_message.reply_text("🛠 ربات موقتاً در حالت نگهداری است؛ کمی بعد دوباره تلاش کنید.")
-        return
-    if not await _ensure_channel_member(update, ctx):
         return
     if wordle.is_active(update.effective_chat.id):
         return
@@ -505,9 +515,6 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         data == "start_flow" or data.startswith(("pick_mode_", "pick_diff_", "pick_length_"))
     ):
         await query.answer("🛠 ربات موقتاً در حالت نگهداری است.", show_alert=True)
-        return
-    if (data == "start_flow" or data.startswith(("pick_mode_", "pick_diff_", "pick_length_"))) \
-            and not await _ensure_channel_member(update, ctx):
         return
     is_menu_action = data.startswith(("pm_", "report:")) or data == "game:home"
     if update.effective_chat and arcade.is_active(update.effective_chat.id) and not is_menu_action:
@@ -784,9 +791,6 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     question = session.current_question
     if not question or not question.accepts_guess():
         return
-    if not await _ensure_channel_member(update, ctx):
-        return
-
     first_attempt = user.id not in question.attempts
     question.attempts.add(user.id)
 
@@ -1027,6 +1031,15 @@ def _admin_keyboard(maintenance: bool = False) -> InlineKeyboardMarkup:
     ])
 
 
+def _admin_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("🛠 پنل مدیریت")]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="ابزار مدیریت ربات",
+    )
+
+
 def _is_admin(user_id: int | None) -> bool:
     return user_id is not None and user_id in config.ADMIN_IDS
 
@@ -1047,6 +1060,9 @@ async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"🎮 {'شروع بازی‌ها متوقف است' if maintenance else 'بازی‌ها فعال هستند'}",
         parse_mode=PARSE,
         reply_markup=_admin_keyboard(maintenance),
+    )
+    await update.effective_message.reply_text(
+        "🛠 پنل مدیریت", reply_markup=_admin_reply_keyboard()
     )
 
 
@@ -1258,10 +1274,21 @@ async def handle_admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
     if not user or not _is_admin(user.id) or not message or not update.effective_chat \
             or update.effective_chat.type != "private":
         return False
+    text = (message.text or "").strip()
+    if text == "🛠 پنل مدیریت":
+        maintenance = _maintenance(ctx)
+        stats = await db.get_bot_stats()
+        await message.reply_text(
+            "🛠 <b>پنل مدیریت واژه‌لند</b>\n\n"
+            f"👥 {stats['users']} کاربر  ·  🚩 {stats['open_reports']} گزارش باز\n"
+            f"🎮 {'شروع بازی‌ها متوقف است' if maintenance else 'بازی‌ها فعال هستند'}",
+            parse_mode=PARSE,
+            reply_markup=_admin_keyboard(maintenance),
+        )
+        return True
     state = ctx.user_data.get("admin_state")
     if not state:
         return False
-    text = (message.text or "").strip()
     if state == "broadcast":
         if not text:
             await message.reply_text("پیام متنی بفرست.")
