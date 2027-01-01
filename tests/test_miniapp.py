@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import aiohttp
+import config
 from miniapp import MODES, MiniAppService, validate_init_data
 
 
@@ -60,7 +61,7 @@ class MiniAppRoomTests(unittest.IsolatedAsyncioTestCase):
 
         room_id = "A1B2C3D4E5F60718"
         state = {"phase": "discussion", "spy_id": 101, "location": "سینما",
-                 "category": "تفریح", "questions": [], "votes": {}}
+                 "category": "تفریح", "questions": [], "votes": {}, "deadline": time.time() + 90}
         async with aiosqlite.connect(self.service.db_path) as conn:
             await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
                                (room_id, 101, "spy", "playing", json.dumps(state), 1, 1))
@@ -72,12 +73,80 @@ class MiniAppRoomTests(unittest.IsolatedAsyncioTestCase):
         civilian_view = await self.service._room_view(room_id, {"id": 202, "first_name": "سارا"})
         spy_view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
         self.assertEqual(civilian_view["private"],
-                         {"role": "civilian", "location": "سینما", "category": "تفریح"})
-        self.assertEqual(spy_view["private"], {"role": "spy"})
+                         {"role": "civilian", "location": "سینما", "category": "تفریح",
+                          "my_question_count": 0, "answered_questions": []})
+        self.assertEqual(spy_view["private"],
+                         {"role": "spy", "my_question_count": 0, "answered_questions": []})
         self.assertNotIn("spy_id", civilian_view["state"])
         self.assertNotIn("location", civilian_view["state"])
         self.assertNotIn("category", civilian_view["state"])
         self.assertEqual(civilian_view["user_id"], 202)
+
+    async def test_spy_questions_can_be_answered_and_vote_tie_favors_spy(self):
+        import aiosqlite
+
+        room_id = "B1B2C3D4E5F60718"
+        players = [{"id": 101, "name": "آرمان"}, {"id": 202, "name": "سارا"},
+                   {"id": 303, "name": "ندا"}]
+        state = {"phase": "discussion", "spy_id": 303, "location": "موزه", "category": "فرهنگ",
+                 "questions": [{"user_id": 101, "name": "آرمان", "text": "اینجا شلوغ است؟", "answers": []}],
+                 "votes": {}, "deadline": time.time() + 90}
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
+                               (room_id, 101, "spy", "playing", json.dumps(state), 1, 1))
+            await self.service._apply_action(conn, room_id, "spy", state, players,
+                                             {"id": 202, "first_name": "سارا"}, "question_answer",
+                                             {"question_index": 0, "text": "گاهی خلوت می‌شود."})
+            self.assertEqual(state["questions"][0]["answers"][0]["user_id"], 202)
+        state["votes"] = {"101": 202, "202": 101}
+        self.assertTrue(self.service._spy_won_vote(state))
+        state["votes"] = {"101": 303, "202": 303, "303": 101}
+        self.assertFalse(self.service._spy_won_vote(state))
+
+    async def test_spy_discussion_and_vote_advance_when_players_are_away(self):
+        import aiosqlite
+
+        room_id = "C1B2C3D4E5F60718"
+        state = {"phase": "discussion", "spy_id": 202, "location": "موزه", "category": "فرهنگ",
+                 "questions": [], "votes": {}, "deadline": time.time() - 1}
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
+                               (room_id, 101, "spy", "playing", json.dumps(state), 1, 1))
+            await conn.executemany(
+                "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                [(room_id, 101, "آرمان", "", 1), (room_id, 202, "سارا", "", 2),
+                 (room_id, 303, "ندا", "", 3)],
+            )
+            await conn.commit()
+        view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
+        self.assertEqual(view["state"]["phase"], "vote")
+        state["phase"] = "vote"; state["deadline"] = time.time() - 1
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("UPDATE mini_rooms SET state_json=? WHERE room_id=?",
+                               (json.dumps(state), room_id))
+            await conn.commit()
+        view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
+        self.assertEqual(view["status"], "ended")
+        self.assertIn("جاسوس", view["state"]["result"])
+
+    async def test_memory_sequence_is_hidden_as_soon_as_reveal_phase_ends(self):
+        import aiosqlite
+
+        room_id = "D1B2C3D4E5F60718"
+        sequence = ["◆", "●", "▲", "✦"]
+        state = {"phase": "memory_input", "sequence": sequence, "choices": sequence,
+                 "show_until": time.time() - 1, "deadline": time.time() + 40, "submitted": {}}
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
+                               (room_id, 101, "memory", "playing", json.dumps(state), 1, 1))
+            await conn.execute(
+                "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                (room_id, 101, "آرمان", "", 1),
+            )
+            await conn.commit()
+        view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
+        self.assertNotIn("sequence", view["state"])
+        self.assertNotIn("sequence", view["private"])
 
     async def test_http_server_serves_shell_and_requires_telegram_auth_for_api(self):
         self.service.bot = SimpleNamespace(get_me=lambda: None)

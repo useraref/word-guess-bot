@@ -50,9 +50,10 @@
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
     });
+    const raw = await response.text();
     let data;
-    try { data = await response.json(); }
-    catch { data = { message: await response.text() }; }
+    try { data = raw ? JSON.parse(raw) : {}; }
+    catch { data = { message: raw }; }
     if (response.status === 403 && data?.error === "channel_required") {
       showChannelGate(data);
       const err = new Error(data.message || "عضویت در کانال لازم است.");
@@ -202,7 +203,14 @@
     clearScreen();
     const panel = el("section", "panel");
     const head = el("div", "panel-title");
-    head.append(el("h2", "", room.mode_info.name), el("span", "status-badge", room.status === "lobby" ? "در انتظار" : room.status === "playing" ? "در حال بازی" : "پایان"));
+    let status = room.status === "lobby" ? "در انتظار" : room.status === "playing" ? "در حال بازی" : "پایان";
+    const timerDeadline = room.mode === "memory" && room.state?.phase === "show"
+      ? room.state.show_until : room.state?.deadline;
+    if (room.status === "playing" && timerDeadline) {
+      const remaining = Math.max(0, Math.ceil(timerDeadline - Date.now() / 1000));
+      status += ` · ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
+    }
+    head.append(el("h2", "", room.mode_info.name), el("span", "status-badge", status));
     panel.append(head);
     const code = el("div", "room-code", room.room_id);
     code.setAttribute("aria-label", `کد اتاق ${room.room_id}`);
@@ -214,15 +222,17 @@
       catch { toast(`کد اتاق: ${room.room_id}`); }
     }));
     panel.append(share);
-    panel.append(sectionTitle(`بازیکنان ${room.players.length}/6`, `MIN ${room.min_players}`));
+    panel.append(sectionTitle(`بازیکنان ${room.players.length}/${room.max_players || 6}`, `MIN ${room.min_players}`));
     const list = el("div", "player-list");
     room.players.forEach((player, index) => {
       const row = el("div", "player-row");
       const tag = el("div", "player-tag");
       tag.append(el("span", "player-index", String(index + 1).padStart(2, "0")), el("span", "", player.name));
       row.append(tag);
-      if (player.id === room.owner_id) row.append(el("span", "owner-badge", "سازنده"));
-      else if (room.status !== "lobby") row.append(el("span", "micro-label", `${player.score} PTS`));
+      const meta = el("span", "player-meta");
+      if (player.id === room.owner_id) meta.append(el("span", "owner-badge", "سازنده"));
+      if (room.status !== "lobby") meta.append(el("span", "player-score", `${player.score} امتیاز`));
+      row.append(meta);
       list.append(row);
     });
     panel.append(list);
@@ -265,6 +275,9 @@
         const spy = room.players.find(player => player.id === stateData.spy_revealed);
         section.append(el("p", "muted", `جاسوس: ${spy?.name || "—"}  ·  مکان: ${stateData.location_revealed || "—"}`));
       }
+      section.append(button("شروع دوباره‌ی همین مود", "primary", () => {
+        state.room = null; clearRoomUrl(); openMode(room.mode);
+      }));
       section.append(button("بازگشت به مودها", "ghost", () => { state.room = null; clearRoomUrl(); renderHome(); }));
       return section;
     }
@@ -353,33 +366,65 @@
   function renderSpy(room, section) {
     const current = room.private || {};
     const phase = room.state.phase;
-    section.append(el("div", "micro-label", `SPY PROTOCOL // ${String(phase || "").toUpperCase()}`));
+    const phaseNames = { discussion: "پرس‌وجو و گفت‌وگو", vote: "رأی‌گیری محرمانه", ended: "نتیجه‌ی عملیات" };
+    section.append(el("div", "spy-phase-head"), el("div", "micro-label", `SPY PROTOCOL // ${String(phase || "").toUpperCase()}`),
+      el("h3", "", phaseNames[phase] || "آماده‌سازی"));
+    const phaseHead = section.querySelector(".spy-phase-head");
+    if (room.state.deadline && phase !== "ended") {
+      const seconds = Math.max(0, Math.ceil(room.state.deadline - Date.now() / 1000));
+      phaseHead.append(el("span", "spy-clock", `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`));
+    }
     if (current.role) {
       const role = el("div", `role-card ${current.role === "civilian" ? "civilian" : ""}`);
       role.append(el("small", "", current.role === "spy" ? "IDENTITY // CLASSIFIED" : "CITIZEN // LOCATION FOUND"),
         el("strong", "", current.role === "spy" ? "تو جاسوسی" : current.location || "—"),
-        el("p", "", current.role === "spy" ? "با سؤال‌ها مکان را کشف کن؛ یا قبل از رأی، آن را حدس بزن." : "با سؤال‌های هوشمندانه جاسوس را پیدا کنید."));
+        el("p", "", current.role === "spy"
+          ? "با پاسخ‌های محتاطانه خودت را لو نده. از سؤال‌ها مکان را کشف کن یا پیش از رأی آن را حدس بزن."
+          : `دسته: ${current.category || "—"} · با سؤال‌های دقیق جاسوس را پیدا کنید.`));
       section.append(role);
     }
     if (phase === "discussion") {
-      section.append(el("p", "muted", `دسته: ${current.category || "مخفی"} · هر بازیکن حداکثر دو سؤال می‌پرسد.`));
+      section.append(el("div", "spy-instructions", "هر نفر دو سؤال می‌پرسد و می‌تواند به سؤال‌های دیگران جواب بدهد. جاسوس مکان را نمی‌داند؛ پاسخ‌ها را بسنجید."));
       const feed = el("div", "feed");
-      (room.state.questions || []).forEach(item => {
-        const line = el("div", "feed-item"); line.append(el("strong", "", item.name), document.createTextNode(item.text)); feed.append(line);
+      (room.state.questions || []).forEach((item, index) => {
+        const card = el("article", "spy-question-card");
+        const line = el("div", "feed-item");
+        line.append(el("strong", "", item.name), document.createTextNode(item.text));
+        card.append(line);
+        (item.answers || []).forEach(answer => {
+          const reply = el("div", "spy-answer");
+          reply.append(el("strong", "", answer.name), document.createTextNode(answer.text));
+          card.append(reply);
+        });
+        const answered = (current.answered_questions || []).includes(index);
+        if (item.user_id !== room.user_id && !answered) {
+          const answer = el("input", "field"); answer.dataset.focusKey = `spy-answer-${index}`;
+          answer.maxLength = 120; answer.placeholder = "پاسخ کوتاه و طبیعی…";
+          const submitAnswer = () => {
+            const text = answer.value.trim();
+            if (text) action(room, { kind: "question_answer", question_index: index, text });
+          };
+          answer.addEventListener("keydown", event => { if (event.key === "Enter") submitAnswer(); });
+          card.append(answer, button("پاسخ به این سؤال", "ghost", submitAnswer));
+        }
+        feed.append(card);
       });
       if (!feed.childNodes.length) feed.append(el("div", "empty-state", "اتاق ساکت است؛ اولین سؤال را بپرس."));
       section.append(feed);
-      const question = el("input", "field"); question.dataset.focusKey = "spy-question"; question.maxLength = 160; question.placeholder = "یک سؤال کوتاه برای بازیکنان…";
-      const ask = () => { const text = question.value.trim(); if (text) action(room, { kind: "question", text }); };
-      question.addEventListener("keydown", event => { if (event.key === "Enter") ask(); });
-      section.append(question, button("ارسال سؤال", "", ask));
+      if ((current.my_question_count || 0) < 2) {
+        const question = el("input", "field"); question.dataset.focusKey = "spy-question"; question.maxLength = 160; question.placeholder = "سؤالی بپرس که مکان را لو ندهد…";
+        const ask = () => { const text = question.value.trim(); if (text) action(room, { kind: "question", text }); };
+        question.addEventListener("keydown", event => { if (event.key === "Enter") ask(); });
+        section.append(question, button(`ارسال سؤال · ${2 - (current.my_question_count || 0)} باقی‌مانده`, "", ask));
+      } else section.append(el("p", "muted", "هر دو سؤال این دور را فرستاده‌ای؛ حالا گفت‌وگو را دنبال کن."));
       if (current.role === "spy") {
         const guess = el("input", "field"); guess.dataset.focusKey = "spy-guess"; guess.maxLength = 60; guess.placeholder = "حدس مکان؛ فقط برای جاسوس";
         section.append(guess, button("حدس مکان", "pink", () => { if (guess.value.trim()) action(room, { kind: "guess_location", text: guess.value.trim() }); }));
       }
-      if (room.is_owner) section.append(button("شروع رأی‌گیری", "primary", () => action(room, { kind: "start_vote"})));
+      if (room.is_owner) section.append(button("پایان گفت‌وگو و شروع رأی‌گیری", "primary", () => action(room, { kind: "start_vote"})));
     } else if (phase === "vote") {
-      section.append(el("p", "muted", `به نظرت جاسوس کیست؟ رأی ثبت‌شده: ${room.state.votes_count || 0}/${room.players.length}`));
+      section.append(el("div", "spy-instructions", "هر بازیکن یک رأی محرمانه دارد. اگر رأی‌ها مساوی شوند یا زمان تمام شود، جاسوس فرار می‌کند."),
+        el("p", "muted", `رأی ثبت‌شده: ${room.state.votes_count || 0}/${room.players.length}`));
       const choices = el("div", "vote-grid");
       room.players.filter(player => player.id !== room.user_id).forEach(player => {
         const vote = button(player.name, `vote-button ${room.state.my_vote === player.id ? "selected" : ""}`,
@@ -406,14 +451,38 @@
     panel.append(input, button("ورود به اتاق", "primary", () => openRoomByCode(input.value)));
     screen.append(panel);
   }
-  function showProfile() {
+  async function showProfile() {
     state.view = "profile"; setDock("profile"); stopPolling(); clearScreen();
     const panel = el("section", "panel");
     panel.append(el("div", "micro-label", "PLAYER DATA // VERIFIED"), el("h2", "", state.user?.first_name || "بازیکن"),
       el("p", "muted", state.user?.username ? `@${state.user.username}` : `شناسه تلگرام ${state.user?.id || "—"}`),
-      el("div", "result-banner", "اتاق‌ها و نقش‌های مخفی با تأیید هویت تلگرام نگهداری می‌شوند."),
       button("بازگشت به مودها", "ghost", renderHome));
     screen.append(panel);
+    const history = el("section", "panel room-history");
+    history.append(sectionTitle("اتاق‌های اخیر", "ROOM ARCHIVE"));
+    const loading = el("p", "muted", "در حال دریافت اتاق‌ها…");
+    history.append(loading); screen.append(history);
+    try {
+      const response = await api("/api/my-rooms");
+      if (state.view !== "profile") return;
+      loading.remove();
+      if (!response.rooms.length) {
+        history.append(el("div", "empty-state", "هنوز وارد اتاقی نشده‌ای. یک مود انتخاب کن و اتاق بساز."));
+        return;
+      }
+      response.rooms.forEach(room => {
+        const card = el("article", "history-card");
+        const status = room.status === "lobby" ? "در انتظار بازیکن" : room.status === "playing" ? "بازی در جریان" : "پایان‌یافته";
+        card.append(el("div", "history-copy", `${room.mode_info.name} · ${status}`),
+          el("p", "muted", `${room.players.length} بازیکن · کد ${room.room_id}`),
+          button(room.status === "ended" ? "دیدن نتیجه" : "بازگشت به اتاق", "ghost", () => {
+            state.room = room; setRoomUrl(room.room_id); renderRoom(room);
+          }));
+        history.append(card);
+      });
+    } catch (error) {
+      loading.textContent = error.message || "فهرست اتاق‌ها بارگیری نشد.";
+    }
   }
   function showInviteRoom(roomId) {
     return api(`/api/rooms/${roomId}/join`, { method: "POST", body: {} });

@@ -129,6 +129,7 @@ class MiniAppService:
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/me", self.api_me)
         app.router.add_get("/api/modes", self.api_modes)
+        app.router.add_get("/api/my-rooms", self.api_my_rooms)
         app.router.add_post("/api/rooms", self.api_create_room)
         app.router.add_get("/api/rooms/{room_id}", self.api_room)
         app.router.add_post("/api/rooms/{room_id}/join", self.api_join_room)
@@ -149,17 +150,13 @@ class MiniAppService:
 
     @web.middleware
     async def _security_headers(self, request, handler):
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            response = web.Response(status=exc.status, reason=exc.reason,
+                                    text=exc.text, headers=exc.headers)
         if request.path.startswith("/api/"):
-            try:
-                response = await handler(request)
-            except web.HTTPException as exc:
-                response = exc
             response.headers["Cache-Control"] = "no-store"
-        else:
-            try:
-                response = await handler(request)
-            except web.HTTPException as exc:
-                response = exc
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
@@ -183,7 +180,7 @@ class MiniAppService:
         path = (ROOT / name).resolve()
         if path.parent != ROOT.resolve():
             raise web.HTTPNotFound()
-        return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+        return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     def _init_user(self, request) -> dict:
         header = request.headers.get("Authorization", "")
@@ -241,6 +238,21 @@ class MiniAppService:
     async def api_modes(self, request):
         await self._authorized(request)
         return web.json_response({"modes": MODES})
+
+    async def api_my_rooms(self, request):
+        user = await self._authorized(request)
+        async with aiosqlite.connect(self.db_path) as conn:
+            rows = await (await conn.execute(
+                "SELECT r.room_id FROM mini_rooms r JOIN mini_room_players p ON p.room_id=r.room_id "
+                "WHERE p.user_id=? ORDER BY r.updated_at DESC LIMIT 20", (user["id"],)
+            )).fetchall()
+        rooms = []
+        for (room_id,) in rows:
+            try:
+                rooms.append(await self._room_view(room_id, user))
+            except web.HTTPNotFound:
+                continue
+        return web.json_response({"rooms": rooms})
 
     async def _body(self, request) -> dict:
         try:
@@ -352,7 +364,9 @@ class MiniAppService:
             if len(players) < minimum:
                 await conn.rollback()
                 raise web.HTTPConflict(text=f"برای شروع دست‌کم {minimum} بازیکن لازم است.")
+            room_setup = json.loads(room[3] or "{}")
             state = self._new_game(room[1], players)
+            state["max_players"] = int(room_setup.get("max_players", 6))
             await conn.execute("UPDATE mini_rooms SET status='playing',state_json=?,updated_at=? WHERE room_id=?",
                                (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
             await conn.commit()
@@ -408,7 +422,8 @@ class MiniAppService:
             location, category = secrets.choice(LOCATIONS)
             spy = secrets.choice(players)["id"]
             return {"phase": "discussion", "location": location, "category": category,
-                    "spy_id": spy, "questions": [], "votes": {}, "started_at": now}
+                    "spy_id": spy, "questions": [], "votes": {}, "started_at": now,
+                    "deadline": now + 120}
         if mode == "reaction":
             icons = ["◆", "●", "▲", "✦", "■", "⬟", "✚", "◈"]
             choices = secrets.SystemRandom().sample(icons, 6)
@@ -420,7 +435,8 @@ class MiniAppService:
             choices = secrets.SystemRandom().sample(icons, 6)
             sequence = secrets.SystemRandom().choices(choices, k=4)
             return {"phase": "show", "choices": choices, "sequence": sequence,
-                    "show_until": now + 4, "submitted": {}, "started_at": now}
+                    "show_until": now + 4, "deadline": now + 50,
+                    "submitted": {}, "started_at": now}
         if mode == "stealth":
             word, clue, _ = get_stealth_word(Difficulty.MEDIUM)
             return {"phase": "guess", "answer": word, "prompt": clue,
@@ -447,9 +463,28 @@ class MiniAppService:
                 if sum(1 for item in questions if item["user_id"] == uid) >= 2:
                     raise web.HTTPConflict(text="برای این دور دو سؤال فرستاده‌ای.")
                 questions.append({"user_id": uid, "name": user["first_name"], "text": text,
-                                  "at": int(time.time())})
+                                  "answers": [], "at": int(time.time())})
                 await conn.execute("INSERT INTO mini_room_events(room_id,user_id,kind,content,created_at) VALUES(?,?,?,?,?)",
                                    (room_id, uid, "question", text, int(time.time())))
+                return
+            if state.get("phase") == "discussion" and kind == "question_answer":
+                index = body.get("question_index")
+                answer = str(body.get("text", "")).strip()
+                questions = state.setdefault("questions", [])
+                if type(index) is not int or not 0 <= index < len(questions):
+                    raise web.HTTPBadRequest(text="این سؤال دیگر در دسترس نیست.")
+                question = questions[index]
+                if uid == question["user_id"]:
+                    raise web.HTTPConflict(text="نویسنده‌ی سؤال نمی‌تواند به سؤال خودش پاسخ دهد.")
+                if not answer or len(answer) > 120:
+                    raise web.HTTPBadRequest(text="پاسخ باید بین ۱ تا ۱۲۰ نویسه باشد.")
+                answers = question.setdefault("answers", [])
+                if any(item["user_id"] == uid for item in answers):
+                    raise web.HTTPConflict(text="به این سؤال قبلاً پاسخ داده‌ای.")
+                answers.append({"user_id": uid, "name": user["first_name"], "text": answer,
+                                "at": int(time.time())})
+                await conn.execute("INSERT INTO mini_room_events(room_id,user_id,kind,content,created_at) VALUES(?,?,?,?,?)",
+                                   (room_id, uid, "answer", answer, int(time.time())))
                 return
             if state.get("phase") == "discussion" and kind == "guess_location":
                 if uid != state.get("spy_id"):
@@ -468,6 +503,7 @@ class MiniAppService:
                     raise web.HTTPForbidden(text="فقط سازنده‌ی اتاق می‌تواند رأی‌گیری را شروع کند.")
                 state["phase"] = "vote"
                 state["votes"] = {}
+                state["deadline"] = time.time() + 45
                 return
             if state.get("phase") == "vote" and kind == "vote":
                 target = body.get("target_id")
@@ -475,12 +511,7 @@ class MiniAppService:
                     raise web.HTTPBadRequest(text="رأی معتبر نیست.")
                 state.setdefault("votes", {})[str(uid)] = target
                 if len(state["votes"]) >= len(players):
-                    tally: dict[int, int] = {}
-                    for vote in state["votes"].values():
-                        tally[vote] = tally.get(vote, 0) + 1
-                    highest = max(tally.values(), default=0)
-                    accused = [target_id for target_id, count in tally.items() if count == highest]
-                    spy_won = len(accused) != 1 or accused[0] != state["spy_id"]
+                    spy_won = self._spy_won_vote(state)
                     await self._finish_spy(conn, room_id, state, players, spy_won=spy_won,
                                            result="جاسوس از رأی‌ها جان سالم به‌در برد." if spy_won
                                            else "شهروندها جاسوس را پیدا کردند.")
@@ -580,6 +611,16 @@ class MiniAppService:
                 await conn.execute("UPDATE mini_room_players SET score=score+50 WHERE room_id=? AND user_id=?",
                                    (room_id, player["id"]))
 
+    def _spy_won_vote(self, state: dict) -> bool:
+        tally: dict[int, int] = {}
+        for vote in state.get("votes", {}).values():
+            tally[vote] = tally.get(vote, 0) + 1
+        if not tally:
+            return True
+        highest = max(tally.values())
+        accused = [target_id for target_id, count in tally.items() if count == highest]
+        return len(accused) != 1 or accused[0] != state.get("spy_id")
+
     async def _room_view(self, room_id: str, user: dict) -> dict:
         async with aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
@@ -589,16 +630,33 @@ class MiniAppService:
             room_status = room["status"]
             if room["status"] == "playing":
                 state = json.loads(room["state_json"] or "{}")
-                if state.get("phase") == "show" and time.time() >= state.get("show_until", 0):
+                now = time.time()
+                if room["mode"] == "spy" and state.get("phase") == "discussion" and now >= state.get("deadline", 0):
+                    state["phase"] = "vote"
+                    state["votes"] = {}
+                    state["deadline"] = now + 45
+                    await conn.execute("UPDATE mini_rooms SET state_json=?,updated_at=? WHERE room_id=?",
+                                       (json.dumps(state, ensure_ascii=False), int(now), room_id))
+                    await conn.commit()
+                elif room["mode"] == "spy" and state.get("phase") == "vote" and now >= state.get("deadline", 0):
+                    players = await self._players(conn, room_id)
+                    spy_won = self._spy_won_vote(state)
+                    result = "جاسوس از رأی‌ها جان سالم به‌در برد." if spy_won else "شهروندها جاسوس را پیدا کردند."
+                    await self._finish_spy(conn, room_id, state, players, spy_won=spy_won, result=result)
+                    await conn.execute("UPDATE mini_rooms SET status='ended',state_json=?,updated_at=? WHERE room_id=?",
+                                       (json.dumps(state, ensure_ascii=False), int(now), room_id))
+                    await conn.commit()
+                    room_status = "ended"
+                elif state.get("phase") == "show" and now >= state.get("show_until", 0):
                     state["phase"] = "memory_input"
                     await conn.execute("UPDATE mini_rooms SET state_json=?,updated_at=? WHERE room_id=?",
-                                       (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+                                       (json.dumps(state, ensure_ascii=False), int(now), room_id))
                     await conn.commit()
-                elif state.get("deadline") and time.time() >= state["deadline"]:
+                elif state.get("deadline") and now >= state["deadline"]:
                     state["phase"] = "ended"
                     state["result"] = "زمان این دور تمام شد."
                     await conn.execute("UPDATE mini_rooms SET status='ended',state_json=?,updated_at=? WHERE room_id=?",
-                                       (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+                                       (json.dumps(state, ensure_ascii=False), int(now), room_id))
                     await conn.commit()
                     room_status = "ended"
             else:
@@ -611,12 +669,18 @@ class MiniAppService:
         mode = room["mode"]
         private: dict = {}
         public = {key: value for key, value in state.items()
-                  if key not in {"answer", "spy_id", "location", "category", "guesses", "submitted", "votes"}}
+                  if key not in {"answer", "spy_id", "location", "category", "sequence",
+                                 "guesses", "submitted", "votes", "attempts"}}
         if mode == "spy" and room["status"] != "lobby":
             private["role"] = "spy" if state.get("spy_id") == user["id"] else "civilian"
             if state.get("spy_id") != user["id"]:
                 private["location"] = state.get("location")
                 private["category"] = state.get("category")
+            private["my_question_count"] = sum(1 for item in state.get("questions", [])
+                                                if item.get("user_id") == user["id"])
+            private["answered_questions"] = [index for index, item in enumerate(state.get("questions", []))
+                                               if any(answer.get("user_id") == user["id"]
+                                                      for answer in item.get("answers", []))]
             if state.get("phase") == "ended":
                 public["spy_revealed"] = state.get("spy_revealed")
                 public["location_revealed"] = state.get("location_revealed")
@@ -640,7 +704,8 @@ class MiniAppService:
                              "text": event[2], "created_at": event[3]} for event in reversed(events)]
         return {"room_id": room_id, "user_id": user["id"], "mode": mode, "mode_info": MODES[mode],
                 "status": room_status, "owner_id": room["owner_id"],
-                "players": players, "state": public, "private": private,
+                "players": players, "max_players": int(state.get("max_players", 6)),
+                "state": public, "private": private,
                 "is_owner": room["owner_id"] == user["id"],
                 "min_players": 3 if mode == "spy" else 2,
                 "invite_url": f"https://t.me/{self.bot_username}?start=room_{room_id}"}
