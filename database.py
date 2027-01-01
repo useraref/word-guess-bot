@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS players (
     username   TEXT,
     first_name TEXT,
     score      INTEGER DEFAULT 0,
+    coins      INTEGER DEFAULT 50,
     games_played INTEGER DEFAULT 0,
     wins       INTEGER DEFAULT 0,
     correct_answers INTEGER DEFAULT 0,
@@ -61,6 +62,22 @@ CREATE TABLE IF NOT EXISTS group_scores (
     FOREIGN KEY (user_id) REFERENCES players(user_id)
 );
 
+CREATE TABLE IF NOT EXISTS word_reports (
+    report_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter_id INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    word       TEXT NOT NULL,
+    game_token TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'open',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS bot_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 """
 
 # Persistent connection
@@ -92,6 +109,7 @@ async def init_db() -> None:
         ("best_streak", "ALTER TABLE players ADD COLUMN best_streak INTEGER DEFAULT 0"),
         ("correct_answers", "ALTER TABLE players ADD COLUMN correct_answers INTEGER DEFAULT 0"),
         ("wins", "ALTER TABLE players ADD COLUMN wins INTEGER DEFAULT 0"),
+        ("coins", "ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 50"),
     ]
     for col, sql in migrations:
         if col not in existing_cols:
@@ -147,6 +165,103 @@ async def add_score(user_id: int, points: int) -> int:
         "SELECT score FROM players WHERE user_id = ?", (user_id,)
     )
     return row[0][0] if row else 0
+
+
+async def add_coins(user_id: int, amount: int) -> int:
+    if amount <= 0:
+        stats = await get_player_stats(user_id)
+        return int((stats or {}).get("coins", 0))
+    db = await _get_db()
+    await db.execute("UPDATE players SET coins = coins + ? WHERE user_id = ?", (amount, user_id))
+    await db.commit()
+    row = await db.execute_fetchall("SELECT coins FROM players WHERE user_id = ?", (user_id,))
+    return int(row[0][0]) if row else 0
+
+
+async def spend_coins(user_id: int, amount: int) -> tuple[bool, int]:
+    db = await _get_db()
+    cursor = await db.execute(
+        "UPDATE players SET coins = coins - ? WHERE user_id = ? AND coins >= ?",
+        (amount, user_id, amount),
+    )
+    await db.commit()
+    row = await db.execute_fetchall("SELECT coins FROM players WHERE user_id = ?", (user_id,))
+    return cursor.rowcount == 1, int(row[0][0]) if row else 0
+
+
+async def set_coins(user_id: int, amount: int) -> None:
+    db = await _get_db()
+    await db.execute("UPDATE players SET coins = ? WHERE user_id = ?", (max(0, amount), user_id))
+    await db.commit()
+
+
+async def get_user_ids() -> list[int]:
+    db = await _get_db()
+    rows = await db.execute_fetchall("SELECT user_id FROM players ORDER BY user_id")
+    return [int(row[0]) for row in rows]
+
+
+async def get_bot_stats() -> dict:
+    db = await _get_db()
+    users = await db.execute_fetchall("SELECT COUNT(*), COALESCE(SUM(coins), 0) FROM players")
+    reports = await db.execute_fetchall("SELECT COUNT(*) FROM word_reports WHERE status = 'open'")
+    games = await db.execute_fetchall("SELECT COUNT(*) FROM games")
+    return {"users": int(users[0][0]), "coins": int(users[0][1]),
+            "open_reports": int(reports[0][0]), "games": int(games[0][0])}
+
+
+async def create_word_report(reporter_id: int, chat_id: int, word: str, game_token: str) -> tuple[int, bool]:
+    db = await _get_db()
+    cursor = await db.execute(
+        """INSERT INTO word_reports (reporter_id, chat_id, word, game_token)
+           SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+             SELECT 1 FROM word_reports
+             WHERE reporter_id = ? AND word = ? AND status = 'open'
+           )""",
+        (reporter_id, chat_id, word, game_token, reporter_id, word),
+    )
+    await db.commit()
+    if cursor.rowcount == 1:
+        return int(cursor.lastrowid), True
+    row = await db.execute_fetchall(
+        "SELECT report_id FROM word_reports WHERE reporter_id = ? AND word = ? AND status = 'open' "
+        "ORDER BY report_id DESC LIMIT 1", (reporter_id, word),
+    )
+    return int(row[0][0]), False
+
+
+async def get_word_reports(limit: int = 10, status: str = "open") -> list[dict]:
+    db = await _get_db()
+    rows = await db.execute_fetchall(
+        "SELECT * FROM word_reports WHERE status = ? ORDER BY report_id DESC LIMIT ?",
+        (status, limit),
+    )
+    return [_row_to_dict(row) for row in rows]
+
+
+async def resolve_word_report(report_id: int) -> bool:
+    db = await _get_db()
+    cursor = await db.execute(
+        "UPDATE word_reports SET status = 'reviewed', resolved_at = CURRENT_TIMESTAMP "
+        "WHERE report_id = ? AND status = 'open'", (report_id,),
+    )
+    await db.commit()
+    return cursor.rowcount == 1
+
+
+async def get_setting(key: str, default: str = "") -> str:
+    db = await _get_db()
+    rows = await db.execute_fetchall("SELECT value FROM bot_settings WHERE key = ?", (key,))
+    return str(rows[0][0]) if rows else default
+
+
+async def set_setting(key: str, value: str) -> None:
+    db = await _get_db()
+    await db.execute(
+        "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value),
+    )
+    await db.commit()
 
 
 async def increment_stat(user_id: int, stat: str) -> None:

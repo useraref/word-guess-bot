@@ -33,6 +33,7 @@ GREEN_POINTS = 10
 YELLOW_POINTS = 5
 SOLVE_BONUS = 50
 SCORE_PAGE_SIZE = 5
+HINT_COST = 15
 TILES = {"correct": "🟢", "present": "🟡", "absent": "⚫"}
 KEY_STYLES = {"correct": "success", "present": "primary", "absent": "danger"}
 logger = logging.getLogger(__name__)
@@ -96,6 +97,9 @@ class WordleGame:
     score_page: int | None = None
     draft: str = ""
     invalid_draft: bool = False
+    revealed_positions: set[int] = field(default_factory=set)
+    hinted_users: set[int] = field(default_factory=set)
+    reported_by: set[int] = field(default_factory=set)
     draft_task: asyncio.Task | None = None
     expiry_task: asyncio.Task | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -171,6 +175,10 @@ class WordleGame:
                 lines.append(f"🔁 حدس {min(self.max_guesses, len(self.guesses) + 1)} از {self.max_guesses}")
             if self.difficulty == "easy" and self.target in CATEGORY_BY_WORD:
                 lines.append(f"🗂 دسته‌بندی · {escape(CATEGORY_BY_WORD[self.target])}")
+            if self.revealed_positions:
+                revealed = "  ".join(display_word(self.target[i]) if i in self.revealed_positions else "·"
+                                      for i in range(len(self.target)))
+                lines.append(f"💡 حرف‌های راهنما · {revealed}")
         lines.append("")
         if self.guesses:
             lines.append("🔎 <b>حدس‌ها</b>")
@@ -242,12 +250,14 @@ class WordleGame:
             rows.append([button("⏹ پایان بازی", "finish", "danger")])
             return Keyboard(rows)
         if self.phase == "between":
-            return Keyboard([[button("▶️ دور بعد", "next", "success")], private_score,
+            return Keyboard([[button("▶️ دور بعد", "next", "success")],
+                             [button("🚩 گزارش کلمه", "report")], private_score,
                              [button("⏹ پایان بازی", "finish", "danger")]])
         if self.phase in ("end", "stopped"):
             rows = []
             if self.target:
-                rows.extend([[button("🔄 بازی مجدد", "replay", "success")], score_buttons])
+                rows.extend([[button("🔄 بازی مجدد", "replay", "success")],
+                             [button("🚩 گزارش کلمه", "report")], score_buttons])
             rows.append([Button("🏠 منوی اصلی", callback_data="game:home")])
             return Keyboard(rows)
         if self.phase != "play":
@@ -258,6 +268,8 @@ class WordleGame:
                 for start in range(0, len(ALPHABET), 6)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),
                      button("✅ ثبت کلمه", "submit", "success")])
+        rows.append([button(f"💡 راهنما · {HINT_COST} سکه", "hint", "primary"),
+                     button("🚩 گزارش کلمه", "report", "danger")])
         rows.append(private_score)
         rows.append([button("⏹ پایان بازی", "finish", "danger")])
         return Keyboard(rows)
@@ -272,6 +284,8 @@ class WordleManager:
         self.recent = RecentWords()
         self.open_lock = asyncio.Lock()
         self.on_complete = None
+        self.on_hint = None
+        self.on_report = None
 
     def _retire(self, game):
         self._cancel_expiry(game)
@@ -340,6 +354,8 @@ class WordleManager:
         await self.recent.remember_saved(game.chat_id, game.target)
         game.guesses.clear()
         game.turns_used = 0
+        game.revealed_positions.clear()
+        game.hinted_users.clear()
         game.draft = ""
         game.invalid_draft = False
         game.phase = "play"
@@ -517,6 +533,24 @@ class WordleManager:
             if action in ("scores", "mine", "prev", "nextpage", "backscore") and game.phase not in ("lobby", "setup"):
                 await self._score_action(query, game, action)
                 return
+            if action == "report" and game.phase in ("end", "stopped"):
+                if uid not in game.players:
+                    await query.answer("فقط بازیکنان این بازی می‌توانند گزارش بدهند.")
+                elif uid in game.reported_by:
+                    await query.answer("این کلمه را قبلاً گزارش کرده‌اید.")
+                elif not self.on_report:
+                    await query.answer("گزارش کلمه فعلاً در دسترس نیست.")
+                else:
+                    try:
+                        created = await self.on_report(game, uid)
+                    except Exception:
+                        logger.exception("Word report failed")
+                        await query.answer("ارسال گزارش انجام نشد. دوباره تلاش کنید.")
+                    else:
+                        game.reported_by.add(uid)
+                        await query.answer("گزارش کلمه برای مدیر ارسال شد." if created
+                                           else "این کلمه قبلاً گزارش شده است.")
+                return
             if self.games.get(game.chat_id) is not game and self.pending.get(game.token) is not game:
                 await query.answer("بازی پایان یافته است.")
                 return
@@ -524,12 +558,54 @@ class WordleManager:
                 await query.answer("برای ادامه بازی به صفحه بازی بازگردید.")
                 return
             note = ""
+            refresh = False
             if action == "finish":
                 if uid != game.owner:
                     note = "فقط سازنده می‌تواند بازی را پایان دهد."
                 else:
                     self._cancel_expiry(game)
                     game.phase = "stopped"
+            elif action == "report":
+                if uid not in game.players:
+                    note = "فقط بازیکنان این بازی می‌توانند گزارش بدهند."
+                elif uid in game.reported_by:
+                    note = "این کلمه را قبلاً گزارش کرده‌اید."
+                elif not self.on_report:
+                    note = "گزارش کلمه فعلاً در دسترس نیست."
+                else:
+                    try:
+                        created = await self.on_report(game, uid)
+                    except Exception:
+                        logger.exception("Word report failed")
+                        note = "ارسال گزارش انجام نشد. دوباره تلاش کنید."
+                    else:
+                        game.reported_by.add(uid)
+                        note = "گزارش کلمه برای مدیر ارسال شد." if created else "این کلمه قبلاً گزارش شده است."
+            elif action == "hint" and game.phase == "play":
+                if uid != game.turn:
+                    note = "فقط بازیکنِ نوبت می‌تواند راهنما بگیرد."
+                elif uid in game.hinted_users:
+                    note = "در این دور قبلاً راهنما گرفته‌اید."
+                elif not self.on_hint:
+                    note = "خرید راهنما فعلاً در دسترس نیست."
+                else:
+                    available = [i for i in range(len(game.target)) if i not in game.revealed_positions]
+                    if not available:
+                        note = "همه‌ی حروف کلمه نمایش داده شده‌اند."
+                    else:
+                        try:
+                            paid = await self.on_hint(game, uid)
+                        except Exception:
+                            logger.exception("Wordle hint purchase failed")
+                            paid = False
+                        if not paid:
+                            note = f"سکه کافی نیست؛ هر راهنما {HINT_COST} سکه است."
+                        else:
+                            position = random.choice(available)
+                            game.revealed_positions.add(position)
+                            game.hinted_users.add(uid)
+                            note = f"حرف «{display_word(game.target[position])}» در جای {position + 1} آشکار شد."
+                            refresh = True
             elif game.phase in ("lobby", "setup"):
                 if action in {f"diff{key}" for key in DIFFICULTIES} | {"guessless", "guessmore", "lengthless", "lengthmore", "lengthauto"}:
                     if uid != game.owner:
@@ -649,7 +725,7 @@ class WordleManager:
                 self._queue_draft_edit(query.get_bot(), game)
             else:
                 await query.answer(note or None)
-                if not note:
+                if not note or refresh:
                     self._cancel_draft_edit(game)
                     await self._try_edit(query.get_bot(), game)
 
@@ -666,6 +742,18 @@ class WordleManager:
             self._retire(game)
             await self._try_edit(bot, game)
         return True
+
+    async def stop_all(self, bot) -> int:
+        games = list({game.token: game for game in (*self.games.values(), *self.pending.values())}.values())
+        for game in games:
+            async with game.lock:
+                self._cancel_draft_edit(game)
+                self._cancel_expiry(game)
+                game.score_page = None
+                game.phase = "stopped"
+                self._retire(game)
+                await self._try_edit(bot, game)
+        return len(games)
 
 
 wordle = WordleManager()

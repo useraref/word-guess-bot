@@ -81,3 +81,22 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             await act("submit")
             self.assertEqual(game.scores[1], 250)
             self.assertEqual(game.phase, "end")
+
+    async def test_wordle_hint_costs_once_per_round_and_reports(self):
+        manager = WordleManager()
+        with patch("wordle_game.send_rich_card", AsyncMock(return_value=7)), \
+             patch.object(manager, "_edit", AsyncMock()):
+            await manager.open(None, 1, 1, "A", False)
+            game = next(iter(manager.pending.values()))
+            manager.on_hint = AsyncMock(return_value=True)
+            manager.on_report = AsyncMock(return_value=True)
+            await manager.callback(self.query(game, 1, "round1"))
+            await manager.callback(self.query(game, 1, "start"))
+            await manager.callback(self.query(game, 1, "hint"))
+            self.assertEqual(len(game.revealed_positions), 1)
+            manager.on_hint.assert_awaited_once_with(game, 1)
+            await manager.callback(self.query(game, 1, "hint"))
+            manager.on_hint.assert_awaited_once()
+            await manager.stop(None, 1, 1)
+            await manager.callback(self.query(game, 1, "report"))
+            manager.on_report.assert_awaited_once_with(game, 1)

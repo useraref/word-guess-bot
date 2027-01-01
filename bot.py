@@ -8,6 +8,7 @@ Group-only: games run in group chats. Private chat has a small menu.
 from __future__ import annotations
 
 import logging
+import asyncio
 from telegram import (
     Update,
     InlineKeyboardMarkup,
@@ -28,7 +29,7 @@ from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_htm
 from telegram_compat import button as InlineKeyboardButton
 import database as db
 from game_engine import engine, GamePhase
-from wordle_game import wordle
+from wordle_game import wordle, HINT_COST
 from arcade_game import arcade, LABELS as ARCADE_LABELS, LEVELS as ARCADE_LEVELS
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,11 @@ def _safe_name(user) -> str:
 def _is_group(update: Update) -> bool:
     chat = update.effective_chat
     return chat is not None and chat.type in ("group", "supergroup")
+
+
+def _maintenance(ctx) -> bool:
+    application = getattr(ctx, "application", None)
+    return bool(getattr(application, "bot_data", {}).get("maintenance", False))
 
 
 def _get_chat_id(query) -> int | None:
@@ -132,6 +138,7 @@ def _private_main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top", style="success"),
         ],
         [InlineKeyboardButton("🟩 وردل", callback_data="wdl:solo", style="success")],
+        [InlineKeyboardButton("🪙 کیف پول", callback_data="pm_coins")],
         [InlineKeyboardButton("⚡ واکنش سریع", callback_data="arc:open:reaction"),
          InlineKeyboardButton("🧠 حافظه", callback_data="arc:open:memory")],
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
@@ -208,6 +215,7 @@ def _game_help_text() -> str:
         "/wordle – وردل تک‌نفره یا چندنفره\n"
         "/done – پایان بازی توسط سازنده\n"
         "/rank – رتبه و امتیاز شما\n"
+        "/coins – موجودی سکه\n"
         "/top – جدول جهانی\n"
         "/grouptop – جدول گروه\n"
         "/help – راهنمای بازی"
@@ -228,6 +236,9 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_play(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if _maintenance(ctx):
+        await update.effective_message.reply_text("🛠 ربات موقتاً در حالت نگهداری است؛ کمی بعد دوباره تلاش کنید.")
+        return
     if wordle.is_active(update.effective_chat.id):
         return
     if not _is_group(update):
@@ -318,6 +329,7 @@ async def cmd_rank(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"👤 {_safe_name(user)}\n"
         f"🏷️ رتبه: <b>{rank_title}</b> | 🏆 جهانی: <b>#{global_rank}</b>\n\n"
         f"⭐ امتیاز: <b>{score}</b>\n"
+        f"🪙 سکه: <b>{stats.get('coins', 0)}</b>\n"
         f"🎮 بازی‌ها: <b>{games_played}</b>\n"
         f"✅ پاسخ درست: <b>{correct_answers}</b> / <b>{total_q}</b> ({accuracy:.0f}%)\n"
         f"🔥 بهترین برد پیاپی: <b>{best_streak}</b>\n\n"
@@ -340,6 +352,17 @@ async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(text, parse_mode=PARSE)
 
 
+async def cmd_coins(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
+    stats = await db.get_player_stats(user.id) or {}
+    await update.message.reply_text(
+        f"🪙 موجودی کیف پول شما: <b>{stats.get('coins', 0)}</b> سکه\n"
+        f"💡 هر راهنمای وردل {HINT_COST} سکه هزینه دارد. با بازی کردن سکه می‌گیرید.",
+        parse_mode=PARSE,
+    )
+
+
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(_game_help_text(), parse_mode=PARSE)
 
@@ -360,10 +383,16 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     data = query.data
     user = query.from_user
-    if update.effective_chat and arcade.is_active(update.effective_chat.id):
+    if _maintenance(ctx) and (
+        data == "start_flow" or data.startswith(("pick_mode_", "pick_diff_", "pick_length_"))
+    ):
+        await query.answer("🛠 ربات موقتاً در حالت نگهداری است.", show_alert=True)
+        return
+    is_menu_action = data.startswith("pm_") or data == "game:home"
+    if update.effective_chat and arcade.is_active(update.effective_chat.id) and not is_menu_action:
         await query.answer("بازی دیگری در حال اجراست.")
         return
-    if update.effective_chat and wordle.is_active(update.effective_chat.id):
+    if update.effective_chat and wordle.is_active(update.effective_chat.id) and not is_menu_action:
         await query.answer("وردل در حال اجراست.")
         return
     logger.info(f"Callback: data={data}, user={user.id}")
@@ -547,6 +576,18 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         except Exception: pass
         return
 
+    if data == "pm_coins":
+        await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
+        stats = await db.get_player_stats(user.id) or {}
+        text = (f"🪙 <b>کیف پول</b>\n\nموجودی شما: <b>{stats.get('coins', 0)}</b> سکه\n"
+                f"💡 هر راهنمای وردل {HINT_COST} سکه هزینه دارد. با بازی کردن سکه می‌گیرید.")
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
+        try:
+            await _edit_status(query, text, keyboard)
+        except Exception:
+            pass
+        return
+
     if data == "pm_help":
         text = _game_help_text()
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
@@ -571,6 +612,8 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
 # ── Message handler (group guesses) ─────
 
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await handle_admin_message(update, ctx):
+        return
     if not _is_group(update):
         return
     chat_id = update.effective_chat.id
@@ -602,6 +645,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     if is_correct:
         try:
             await db.add_score(user.id, points)
+            await db.add_coins(user.id, max(1, min(10, points // 10)))
             await db.increment_stat(user.id, "correct_answers")
             player = session.players.get(user.id)
             if player:
@@ -660,6 +704,9 @@ async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat, user = update.effective_chat, update.effective_user
     if not chat or not user or chat.type not in ("private", "group", "supergroup"):
         return
+    if _maintenance(ctx):
+        await update.effective_message.reply_text("🛠 ربات موقتاً در حالت نگهداری است؛ کمی بعد دوباره تلاش کنید.")
+        return
     if wordle.is_active(chat.id):
         return
     if _is_game_running(chat.id):
@@ -672,6 +719,9 @@ async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     query = update.callback_query
     data = query.data or ""
     menu_action = data in ("wdl:open", "wdl:solo") or data.startswith(("wdl:menu:", "wdl:mode:"))
+    if menu_action and _maintenance(ctx):
+        await query.answer("🛠 ربات موقتاً در حالت نگهداری است.", show_alert=True)
+        return
     if not menu_action:
         if data.endswith((":start", ":replay")) and update.effective_chat and _is_game_running(update.effective_chat.id):
             await query.answer("بازی دیگری در این گفتگو فعال است.")
@@ -726,6 +776,9 @@ async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     )
     data = query.data or ""
     parts = data.split(":")
+    if len(parts) >= 2 and parts[1] in ("open", "choose", "level") and _maintenance(ctx):
+        await query.answer("🛠 ربات موقتاً در حالت نگهداری است.", show_alert=True)
+        return
     if len(parts) >= 2 and parts[1] in ("open", "choose", "level"):
         if not can_start or arcade.is_active(chat.id):
             await query.answer("بازی دیگری فعال است.", show_alert=True)
@@ -781,11 +834,217 @@ async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     await arcade.callback(query, can_start=can_start)
 
 
+def _admin_keyboard(maintenance: bool = False) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 وضعیت ربات", callback_data="adm:status")],
+        [InlineKeyboardButton("📣 پیام همگانی", callback_data="adm:broadcast")],
+        [InlineKeyboardButton("🚩 گزارش‌های کلمه", callback_data="adm:reports")],
+        [InlineKeyboardButton("🪙 تنظیم سکه کاربر", callback_data="adm:coins")],
+        [InlineKeyboardButton("🛑 توقف همه بازی‌ها", callback_data="adm:stopall_confirm")],
+        [InlineKeyboardButton(
+            "▶️ فعال‌کردن شروع بازی‌ها" if maintenance else "⏸ توقف شروع بازی‌های تازه",
+            callback_data="adm:maintenance",
+        )],
+    ])
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in config.ADMIN_IDS
+
+
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not _is_admin(user.id):
+        await update.effective_message.reply_text("⛔ این پنل فقط برای مدیر ربات است.")
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await update.effective_message.reply_text("پنل مدیریت را در گفتگوی خصوصی با ربات باز کنید.")
+        return
+    maintenance = _maintenance(ctx)
+    await update.effective_message.reply_text(
+        "🛠 <b>پنل مدیریت واژه‌لند</b>", parse_mode=PARSE,
+        reply_markup=_admin_keyboard(maintenance),
+    )
+
+
+async def _show_admin_reports(query) -> None:
+    reports = await db.get_word_reports(limit=1)
+    if not reports:
+        text = "🚩 گزارش بازی برای بررسی وجود ندارد."
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 تازه‌سازی", callback_data="adm:reports")]])
+    else:
+        report = reports[0]
+        text = (
+            f"🚩 <b>گزارش {report['report_id']}</b>\n"
+            f"واژه: <code>{_escape_html(report['word'])}</code>\n"
+            f"گزارش‌دهنده: <code>{report['reporter_id']}</code>\n"
+            f"گفتگو: <code>{report['chat_id']}</code>\n"
+            f"بازی: <code>{_escape_html(report['game_token'])}</code>\n"
+            f"زمان: {report['created_at']}"
+        )
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ بررسی شد", callback_data=f"adm:resolve:{report['report_id']}")],
+            [InlineKeyboardButton("🔄 گزارش بعدی/تازه‌سازی", callback_data="adm:reports")],
+        ])
+    await _edit_status(query, text, keyboard)
+
+
+async def _broadcast_to_users(bot, admin_id: int, text: str) -> None:
+    user_ids = await db.get_user_ids()
+    sent = failed = 0
+    for index, user_id in enumerate(user_ids, 1):
+        try:
+            await bot.send_message(chat_id=user_id, text=text)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            logger.info("Broadcast delivery failed for user %s: %s", user_id, exc)
+        if index % 20 == 0:
+            await asyncio.sleep(1)
+    try:
+        await bot.send_message(admin_id, f"✅ پیام همگانی تمام شد.\nارسال‌شده: {sent}\nناموفق: {failed}")
+    except Exception:
+        logger.warning("Could not send broadcast summary to admin %s", admin_id)
+
+
+async def admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = query.from_user
+    if not _is_admin(user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    if not query.message or query.message.chat.type != "private":
+        await query.answer("پنل مدیریت فقط در گفتگوی خصوصی در دسترس است.", show_alert=True)
+        return
+    await query.answer()
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "home":
+        await _edit_status(query, "🛠 <b>پنل مدیریت واژه‌لند</b>",
+                           _admin_keyboard(_maintenance(ctx)))
+    elif action == "status":
+        stats = await db.get_bot_stats()
+        engine_games = sum(session.phase == GamePhase.PLAYING for session in engine.sessions.values())
+        wordle_games = len(wordle.games) + len(wordle.pending)
+        arcade_games = len(arcade.games) + len(arcade.pending)
+        text = (
+            "📊 <b>وضعیت ربات</b>\n\n"
+            f"کاربران ثبت‌شده: {stats['users']}\n"
+            f"موجودی کل سکه‌ها: {stats['coins']}\n"
+            f"گزارش‌های باز: {stats['open_reports']}\n"
+            f"بازی‌های فعال عادی: {engine_games}\n"
+            f"بازی‌های فعال وردل: {wordle_games}\n"
+            f"بازی‌های فعال آرکید: {arcade_games}\n"
+            f"پذیرش بازی تازه: {'متوقف' if _maintenance(ctx) else 'فعال'}"
+        )
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 پنل", callback_data="adm:home")]])
+        await _edit_status(query, text, keyboard)
+    elif action == "broadcast":
+        ctx.user_data["admin_state"] = "broadcast"
+        await query.message.reply_text("متن پیام را بفرست. پیام برای کاربرانی ارسال می‌شود که قبلاً ربات را شروع کرده‌اند.")
+    elif action == "broadcast_confirm":
+        text = ctx.user_data.pop("admin_broadcast_text", "")
+        ctx.user_data.pop("admin_state", None)
+        if not text:
+            await query.message.reply_text("متنی برای ارسال پیدا نشد؛ دوباره پیام همگانی را انتخاب کن.")
+        else:
+            ctx.application.create_task(_broadcast_to_users(ctx.bot, user.id, text), name="admin-broadcast")
+            await query.message.reply_text("📣 ارسال همگانی در پس‌زمینه شروع شد؛ نتیجه را خصوصی می‌فرستم.")
+    elif action == "broadcast_cancel":
+        ctx.user_data.pop("admin_state", None)
+        ctx.user_data.pop("admin_broadcast_text", None)
+        await query.message.reply_text("ارسال لغو شد.")
+    elif action == "maintenance":
+        enabled = not _maintenance(ctx)
+        await db.set_setting("maintenance", "on" if enabled else "off")
+        ctx.application.bot_data["maintenance"] = enabled
+        state = "⏸ شروع بازی‌های تازه متوقف شد." if enabled else "▶️ شروع بازی‌های تازه فعال شد."
+        await _edit_status(query, f"🛠 <b>پنل مدیریت واژه‌لند</b>\n\n{state}",
+                           _admin_keyboard(enabled))
+    elif action == "stopall_confirm":
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("بله، همه را متوقف کن", callback_data="adm:stopall")],
+            [InlineKeyboardButton("لغو", callback_data="adm:home")],
+        ])
+        await _edit_status(query, "⚠️ همه‌ی بازی‌های جاری و لابی‌ها متوقف می‌شوند. ادامه بدهم؟", keyboard)
+    elif action == "stopall":
+        count = 0
+        for chat_id, session in list(engine.sessions.items()):
+            if session.phase == GamePhase.PLAYING:
+                await engine.stop_game(chat_id)
+                count += 1
+        count += await wordle.stop_all(ctx.bot)
+        count += await arcade.stop_all(ctx.bot)
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 پنل", callback_data="adm:home")]])
+        await _edit_status(query, f"🛑 {count} بازی و لابی متوقف شد.", keyboard)
+    elif action == "reports":
+        await _show_admin_reports(query)
+    elif action == "resolve" and len(parts) == 3 and parts[2].isdigit():
+        resolved = await db.resolve_word_report(int(parts[2]))
+        await query.message.reply_text("✅ گزارش بررسی شد." if resolved else "این گزارش قبلاً بررسی شده است.")
+        await _show_admin_reports(query)
+    elif action == "coins":
+        ctx.user_data["admin_state"] = "coins"
+        await query.message.reply_text("شناسه تلگرام و تغییر سکه را بفرست؛ مثلاً <code>123456789 25</code> برای افزودن یا <code>123456789 -10</code> برای کم‌کردن.", parse_mode=PARSE)
+    else:
+        await query.message.reply_text("دستور پنل شناخته نشد.")
+
+
+async def handle_admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not _is_admin(user.id) or not message or not update.effective_chat \
+            or update.effective_chat.type != "private":
+        return False
+    state = ctx.user_data.get("admin_state")
+    if not state:
+        return False
+    text = (message.text or "").strip()
+    if state == "broadcast":
+        if not text:
+            await message.reply_text("پیام متنی بفرست.")
+        elif len(text) > 4096:
+            await message.reply_text("حداکثر طول پیام تلگرام ۴۰۹۶ نویسه است؛ کوتاه‌ترش کن.")
+        else:
+            ctx.user_data["admin_broadcast_text"] = text
+            ctx.user_data["admin_state"] = "broadcast_confirm"
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("📣 ارسال برای همه", callback_data="adm:broadcast_confirm"),
+                InlineKeyboardButton("لغو", callback_data="adm:broadcast_cancel"),
+            ]])
+            await message.reply_text(f"پیش‌نمایش پیام برای {len(await db.get_user_ids())} کاربر:\n\n{text}",
+                                     reply_markup=keyboard)
+        return True
+    if state == "coins":
+        parts = text.split()
+        if len(parts) != 2 or not all(part.lstrip("+-").isdigit() for part in parts):
+            await message.reply_text("فرمت درست نیست. نمونه: <code>123456789 25</code>", parse_mode=PARSE)
+            return True
+        user_id, delta = map(int, parts)
+        if user_id <= 0 or delta == 0 or abs(delta) > 100000:
+            await message.reply_text("شناسه یا مقدار تغییر نامعتبر است.")
+            return True
+        await db.get_or_create_player(user_id, "", "بازیکن")
+        if delta > 0:
+            balance = await db.add_coins(user_id, delta)
+        else:
+            paid, balance = await db.spend_coins(user_id, -delta)
+            if not paid:
+                await message.reply_text("موجودی کاربر برای این کاهش کافی نیست.")
+                return True
+        ctx.user_data.pop("admin_state", None)
+        await message.reply_text(f"✅ موجودی کاربر {user_id}: {balance} سکه")
+        return True
+    return False
+
+
 def setup_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("play", cmd_play))
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler("rank", cmd_rank))
+    app.add_handler(CommandHandler("coins", cmd_coins))
+    app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("grouptop", cmd_grouptop))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -793,5 +1052,6 @@ def setup_handlers(app: Application) -> None:
     app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(wordle_callback, pattern=r"^wdl:"))
     app.add_handler(CallbackQueryHandler(arcade_callback, pattern=r"^arc:"))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))

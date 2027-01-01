@@ -431,5 +431,18 @@ class ArcadeManager:
             await self._try_edit(bot, game)
             return True
 
+    async def stop_all(self, bot):
+        games = list({game.token: game for game in (*self.games.values(), *self.pending.values())}.values())
+        for game in games:
+            async with game.lock:
+                self._cancel(game)
+                game.phase = "stopped"
+                game.result = "بازی به‌دستور مدیر متوقف شد."
+                self.games.pop(game.chat_id, None)
+                self.pending.pop(game.token, None)
+                self._remember(game)
+                await self._try_edit(bot, game)
+        return len(games)
+
 
 arcade = ArcadeManager()

@@ -22,7 +22,7 @@ import database as db
 from bot import setup_handlers
 from game_engine import engine
 from arcade_game import arcade
-from wordle_game import wordle
+from wordle_game import wordle, HINT_COST
 from match_store import record_match
 import history_store
 
@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 async def post_init(app: Application) -> None:
     """Called after the Application is initialized."""
     await db.init_db()
+    app.bot_data["maintenance"] = await db.get_setting("maintenance", "off") == "on"
     await history_store.initialize()
     engine.recent.attach(history_store, "words")
     wordle.recent.attach(history_store, "wordle")
@@ -135,6 +136,38 @@ async def post_init(app: Application) -> None:
 
     wordle.on_complete = record_wordle
 
+    async def buy_wordle_hint(game, user_id: int) -> bool:
+        player_name = game.players.get(user_id, "بازیکن")
+        await db.get_or_create_player(user_id, "", player_name)
+        paid, _ = await db.spend_coins(user_id, HINT_COST)
+        return paid
+
+    wordle.on_hint = buy_wordle_hint
+
+    async def report_word(game, user_id: int) -> bool:
+        reporter = game.players.get(user_id, "بازیکن")
+        await db.get_or_create_player(user_id, "", reporter)
+        report_id, created = await db.create_word_report(
+            user_id, game.chat_id, game.target, game.token,
+        )
+        if created:
+            notice = (
+                "🚩 گزارش کلمه‌ی وردل\n"
+                f"شناسه گزارش: {report_id}\n"
+                f"کلمه: {game.target}\n"
+                f"گزارش‌دهنده: {reporter} (ID: {user_id})\n"
+                f"گفتگو: {game.chat_id}\n"
+                f"سطح: {game.difficulty} | دور: {game.round_number}/{game.rounds}"
+            )
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    await app.bot.send_message(admin_id, notice)
+                except TelegramError as exc:
+                    logger.warning("Could not notify admin %s about word report: %s", admin_id, exc)
+        return created
+
+    wordle.on_report = report_word
+
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
         group_commands = [
@@ -149,6 +182,8 @@ async def post_init(app: Application) -> None:
         private_commands = [
             BotCommand("start", "منوی واژه‌لند"),
             BotCommand("wordle", "بازی وردل فارسی"),
+            BotCommand("coins", "موجودی سکه"),
+            BotCommand("admin", "پنل مدیریت"),
             BotCommand("done", "پایان بازی"),
         ]
         await app.bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())

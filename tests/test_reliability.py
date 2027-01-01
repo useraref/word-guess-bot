@@ -49,6 +49,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(await record_match("wordle:1", -1, {1: "A", 2: "B"}, {1: 20}))
                     stats = await database.get_player_stats(1)
                     self.assertEqual((stats["score"], stats["games_played"]), (20, 1))
+                    self.assertEqual(stats["coins"], 5 + 50)
                     copy = str(Path(directory) / "copy.db")
                     snapshot(path, copy)
                     with closing(sqlite3.connect(copy)) as connection:

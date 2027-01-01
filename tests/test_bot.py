@@ -7,12 +7,16 @@ from unittest.mock import AsyncMock, patch
 import database as db
 import game_engine as game
 from bot import _mode_keyboard, _difficulty_keyboard, _private_main_menu
+from bot import _is_admin
+import config
 from telegram.ext import Application, ChatMemberHandler
 from bot import setup_handlers
 
 
 class MenuTests(unittest.TestCase):
     def test_styles_and_callback_limits(self):
+        private_callbacks = {b.callback_data for row in _private_main_menu().inline_keyboard for b in row}
+        self.assertIn("pm_coins", private_callbacks)
         for keyboard in (_mode_keyboard(), _difficulty_keyboard(), _private_main_menu()):
             for row in keyboard.inline_keyboard:
                 for button in row:
@@ -26,6 +30,14 @@ class MenuTests(unittest.TestCase):
         self.assertTrue(any(isinstance(h, ChatMemberHandler) and
                             h.chat_member_types == ChatMemberHandler.MY_CHAT_MEMBER
                             for h in app.handlers[0]))
+        commands = {h.commands for h in app.handlers[0] if hasattr(h, "commands")}
+        self.assertIn(frozenset({"admin"}), commands)
+        self.assertIn(frozenset({"coins"}), commands)
+
+    def test_admin_ids_are_the_access_control(self):
+        with patch.object(config, "ADMIN_IDS", [42]):
+            self.assertTrue(_is_admin(42))
+            self.assertFalse(_is_admin(41))
 
 
 class GameTests(unittest.IsolatedAsyncioTestCase):
@@ -74,6 +86,18 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     await db.get_or_create_player(1, "player", "Player")
                     await db.add_score(1, 12)
+                    self.assertEqual((await db.get_player_stats(1))["coins"], 50)
+                    self.assertTrue((await db.spend_coins(1, 15))[0])
+                    self.assertEqual((await db.get_player_stats(1))["coins"], 35)
+                    self.assertFalse((await db.spend_coins(1, 40))[0])
+                    report_id, created = await db.create_word_report(1, -5, "واژه", "token")
+                    self.assertTrue(created)
+                    duplicate_id, duplicate_created = await db.create_word_report(1, -5, "واژه", "token2")
+                    self.assertEqual(report_id, duplicate_id)
+                    self.assertFalse(duplicate_created)
+                    self.assertTrue(await db.resolve_word_report(report_id))
+                    await db.set_setting("maintenance", "on")
+                    self.assertEqual(await db.get_setting("maintenance"), "on")
                     await db.update_group_score(5, 1, 12, correct=True)
                     self.assertEqual((await db.get_player_stats(1))["score"], 12)
                     self.assertEqual((await db.get_group_leaderboard(5))[0]["score"], 12)
