@@ -98,8 +98,9 @@ def _choose(difficulty: Difficulty | None, exclude: set[str] | None, recent=None
 
 def get_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None, length=None):
     level = difficulty or random.choice(tuple(Difficulty))
-    common = _scramble_pool(level, length)
-    pool = common
+    pool = list(_scramble_pool(level, length))
+    if level == Difficulty.HARD:
+        pool.extend(w for w in _hard_word_pool(length) if w not in pool)
     fresh = [word for word in pool if word not in (exclude or ()) and word not in (recent or ())]
     if not fresh:
         fresh = [word for word in pool if word not in (exclude or ())]
@@ -114,6 +115,14 @@ def _scramble_pool(level: Difficulty, length=None) -> tuple[str, ...]:
     return tuple(sorted(w for w in DAILY_WORDS
                         if (len(w) == length if length else low <= len(w) <= high)
                         and len(set(w)) > 1))
+
+
+@lru_cache(maxsize=4)
+def _hard_word_pool(length=None) -> tuple[str, ...]:
+    from persian_lexicon import load_words
+    words = load_words("common")
+    return tuple(sorted(w for w in words if (len(w) == length if length else 7 <= len(w) <= 9)
+                        and len(set(w)) > 1 and set(w) <= set("آابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی")))
 
 
 def get_stealth_word(difficulty: Difficulty | None = None, exclude: set[str] | None = None, recent=None, length=None):

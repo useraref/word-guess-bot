@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from html import escape
 from uuid import uuid4
 
-from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
+from telegram import InlineKeyboardMarkup as Keyboard
 from telegram.error import BadRequest, TelegramError
 
 from game_ui import send_rich_card, edit_rich_card, status_html
+from telegram_compat import button as Button
 from word_db import normalise_word
 from wordle_words import ALPHABET, WORDS, difficulty_targets
 from daily_words import CATEGORY_BY_WORD, DAILY_WORDS, display_word
@@ -84,6 +85,7 @@ class WordleGame:
     phase: str = "lobby"
     target: str = ""
     guesses: list = field(default_factory=list)
+    turns_used: int = 0
     rounds: int = 3
     difficulty: str = "medium"
     max_guesses: int = MAX_GUESSES
@@ -101,7 +103,7 @@ class WordleGame:
     @property
     def turn(self) -> int:
         players = list(self.players)
-        return players[(self.round_number - 1 + len(self.guesses)) % len(players)]
+        return players[(self.round_number - 1 + self.turns_used) % len(players)]
 
     def mention(self, uid: int) -> str:
         return f'<a href="tg://user?id={uid}">{escape(self.players[uid])}</a>'
@@ -152,23 +154,30 @@ class WordleGame:
                           f"📊 سختی · <b>{DIFFICULTIES[self.difficulty]}</b>",
                           f"🎯 فرصت حدس هر دور · <b>{self.max_guesses}</b>",
                           f"🔤 طول کلمه · <b>{self.word_length or 'خودکار'}</b>",
+                          f"🏅 هر خانه سبز {GREEN_POINTS} امتیاز · زرد {YELLOW_POINTS} امتیاز · حل کامل +{SOLVE_BONUS}",
                           "تعداد دور را انتخاب کنید و سپس بازی را شروع کنید.",
-                          f"🟩 {GREEN_POINTS} امتیاز برای جای درست · 🟨 {YELLOW_POINTS} برای جای دیگر",
-                          f"🏆 پاداش کشف کلمه · {SOLVE_BONUS} امتیاز"])
+                          "هر بازیکن در هر دور یک حدس دارد. حدس نامعتبر نوبت مصرف نمی‌کند."])
             return "\n".join(lines)
         title = "وردل گروهی" if self.group else "وردل تک‌نفره"
         lines = [f"🟩 <b>{title}</b>", f"🔁 دور {self.round_number}/{self.rounds}",
                  f"🔤 {len(self.target)} حرف"]
         if self.phase == "play":
-            lines.append(f"🎯 فرصت حدس باقی‌مانده {self.max_guesses - len(self.guesses)} از {self.max_guesses}")
+            lines.append(f"🎯 فرصت حدس باقی‌مانده {max(0, self.max_guesses - len(self.guesses))} از {self.max_guesses}")
             if self.group:
-                lines.append("👥 " + "، ".join(self.mention(uid) for uid in self.players))
+                order = list(self.players)
+                order_index = order.index(self.turn)
+                shown_order = order[order_index:] + order[:order_index]
+                lines.append("👥 " + "، ".join(self.mention(uid) for uid in shown_order))
+                lines.append(f"🔁 حدس {min(self.max_guesses, len(self.guesses) + 1)} از {self.max_guesses}")
             if self.difficulty == "easy" and self.target in CATEGORY_BY_WORD:
                 lines.append(f"🗂 دسته‌بندی · {escape(CATEGORY_BY_WORD[self.target])}")
         lines.append("")
         if self.guesses:
             lines.append("🔎 <b>حدس‌ها</b>")
         for uid, word, result in self.guesses:
+            if not word:
+                lines.append(f"⏭ {self.mention(uid)} نوبت را رد کرد")
+                continue
             circles = "".join(TILES[cell] for cell in result)
             lines.append(f"\u200f<b>{escape(display_word(word))}</b>  {circles}")
         if self.phase == "play":
@@ -191,10 +200,13 @@ class WordleGame:
                 lines.append(f"🔐 پاسخ · <b>{escape(display_word(self.target))}</b>")
         else:
             won = bool(self.guesses and self.guesses[-1][1] == self.target)
-            lines.extend(["", "🏆 <b>کلمه پیدا شد!</b>" if won else "🏁 <b>بازی پایان یافت.</b>",
+            headline = "🏆 <b>کلمه پیدا شد!</b>" if won else "🏁 <b>بازی پایان یافت.</b>"
+            lines.extend(["", self.last_result, headline,
                           f"🔐 پاسخ · <b>{escape(display_word(self.target))}</b>"])
             if won and self.group:
                 lines.append(f"🎉 حدس آخر · {self.mention(self.guesses[-1][0])}")
+            if self.group:
+                lines.extend(["", "🥇 <b>سه نفر برتر</b>", *self.standings(top=3)])
         return "\n".join(lines)
 
     def keyboard(self) -> Keyboard | None:
@@ -221,12 +233,11 @@ class WordleGame:
                 rows.append([button("🙋 شرکت", "join", "primary"), button("🚪 خروج", "leave")])
             rows.append([button(f"{'✅ ' if self.rounds == n else ''}{n} دور", f"round{n}")
                          for n in ROUND_OPTIONS])
-            rows.append([button("➖ یک دور", "less"), button("➕ یک دور", "more")])
-            rows.append([button(f"{'✅ ' if self.difficulty == key else ''}{label}", f"diff{key}")
-                         for key, label in DIFFICULTIES.items()])
             rows.append([button("➖ حدس", "guessless"), button("➕ حدس", "guessmore")])
             rows.append([button("➖ طول", "lengthless"), button("🔤 طول خودکار", "lengthauto"),
                          button("➕ طول", "lengthmore")])
+            rows.append([button(f"{'✅ ' if self.difficulty == key else ''}{label}", f"diff{key}")
+                         for key, label in DIFFICULTIES.items()])
             rows.append([button("▶️ شروع بازی", "start", "success")])
             rows.append([button("⏹ پایان بازی", "finish", "danger")])
             return Keyboard(rows)
@@ -242,8 +253,8 @@ class WordleGame:
         if self.phase != "play":
             return None
         states = keyboard_letter_states(self.guesses)
-        rows = [[button(letter, f"l{index}", KEY_STYLES.get(states.get(letter))) for index, letter in
-                 enumerate(ALPHABET[start:start + 6], start)]
+        rows = [[button(letter, f"l{index}", KEY_STYLES.get(states.get(letter)))
+                 for index, letter in enumerate(ALPHABET[start:start + 6], start)]
                 for start in range(0, len(ALPHABET), 6)]
         rows.append([button("⌫", "back"), button("پاک کردن", "clear"),
                      button("✅ ثبت کلمه", "submit", "success")])
@@ -257,6 +268,7 @@ class WordleManager:
         self.games: dict[int, WordleGame] = {}
         self.pending: dict[str, WordleGame] = {}
         self.results: OrderedDict[str, WordleGame] = OrderedDict()
+        self.finished_matches: set[str] = set()
         self.recent = RecentWords()
         self.open_lock = asyncio.Lock()
         self.on_complete = None
@@ -277,9 +289,10 @@ class WordleManager:
             logger.warning("Wordle message edit failed: %s", exc)
 
     async def _save_result(self, game):
-        if self.on_complete:
+        if self.on_complete and game.token not in self.finished_matches:
             try:
                 await self.on_complete(game)
+                self.finished_matches.add(game.token)
             except Exception:
                 logger.exception("Wordle result persistence failed")
 
@@ -320,9 +333,13 @@ class WordleManager:
         await self.recent.hydrate(game.chat_id)
         recent = self.recent.get(game.chat_id)
         fresh = [word for word in pool if word not in recent]
+        if not fresh and recent:
+            oldest = set(list(recent)[:max(1, len(recent) // 2)])
+            fresh = [word for word in pool if word not in oldest]
         game.target = random.choice(fresh or pool)
         await self.recent.remember_saved(game.chat_id, game.target)
         game.guesses.clear()
+        game.turns_used = 0
         game.draft = ""
         game.invalid_draft = False
         game.phase = "play"
@@ -346,12 +363,30 @@ class WordleManager:
                         return
                     if game.phase == "between":
                         game.round_number += 1
+                        game.turns_used = 0
                         await self._start(game)
                         self._arm_expiry(bot, game)
                         try:
                             await self._edit(bot, game)
                         except TelegramError as exc:
                             logger.warning("Wordle next round edit failed: %s", exc)
+                        return
+                    if game.phase == "play" and game.group and len(game.players) > 1:
+                        skipped = game.turn
+                        game.last_result = f"⏰ نوبت {game.mention(skipped)} تمام شد."
+                        game.guesses.append((skipped, "", tuple()))
+                        game.turns_used += 1
+                        game.draft = ""
+                        if len(game.guesses) >= game.max_guesses:
+                            self._finish_round(game)
+                            if game.phase == "end":
+                                await self._save_result(game)
+                                self._retire(game)
+                            else:
+                                self._arm_expiry(bot, game)
+                        else:
+                            self._arm_expiry(bot, game)
+                        await self._try_edit(bot, game)
                         return
                     self._cancel_draft_edit(game)
                     game.score_page = None
@@ -371,6 +406,8 @@ class WordleManager:
         else:
             game.last_result = "🏁 فرصت‌های این دور تمام شد."
         game.phase = "end" if game.round_number >= game.rounds else "between"
+        if game.phase == "end":
+            game.last_result += f"\n🏅 مجموع امتیاز شرکت‌کنندگان: {sum(game.scores.values())}"
 
     async def open(self, bot, chat_id: int, uid: int, name: str, group: bool,
                    message_id: int = 0):
@@ -510,12 +547,9 @@ class WordleManager:
                     else:
                         change = 1 if action == "guessmore" else -1
                         game.max_guesses = min(MAX_ALLOWED_GUESSES, max(MIN_GUESSES, game.max_guesses + change))
-                elif action in {f"round{n}" for n in ROUND_OPTIONS} | {"less", "more"}:
+                elif action in {f"round{n}" for n in ROUND_OPTIONS}:
                     if uid != game.owner:
                         note = "فقط سازنده می‌تواند تعداد دور را تعیین کند."
-                    elif action in ("less", "more"):
-                        change = 1 if action == "more" else -1
-                        game.rounds = min(MAX_ROUNDS, max(1, game.rounds + change))
                     else:
                         game.rounds = int(action[5:])
                 elif action == "join" and game.group:
@@ -540,9 +574,13 @@ class WordleManager:
                             if self.is_active(game.chat_id):
                                 note = "بازی دیگری در این گفتگو فعال است."
                             else:
-                                await self._start(game)
-                                self.games[game.chat_id] = game
-                                self.pending.pop(game.token, None)
+                                try:
+                                    await self._start(game)
+                                except ValueError as exc:
+                                    note = str(exc)
+                                else:
+                                    self.games[game.chat_id] = game
+                                    self.pending.pop(game.token, None)
                 else:
                     note = "دکمه نامعتبر است."
             elif game.phase == "play":
@@ -577,6 +615,7 @@ class WordleManager:
                         game.guesses.append((uid, word, result))
                         game.scores[uid] = game.scores.get(uid, 0) + score_guess(result, word == game.target)
                         game.draft = ""
+                        game.turns_used += 1
                         if word == game.target or len(game.guesses) >= game.max_guesses:
                             self._finish_round(game)
                 else:
@@ -586,9 +625,16 @@ class WordleManager:
                     note = "دکمه نامعتبر است."
                 elif uid != game.owner:
                     note = "فقط سازنده می‌تواند دور بعد را شروع کند."
+                elif uid not in game.players:
+                    note = "فقط بازیکنان این بازی می‌توانند ادامه دهند."
                 else:
                     game.round_number += 1
-                    await self._start(game)
+                    game.turns_used = 0
+                    try:
+                        await self._start(game)
+                    except ValueError as exc:
+                        game.round_number -= 1
+                        note = str(exc)
             else:
                 note = "بازی پایان یافته است."
             draft_action = action in ("back", "clear") or (action.startswith("l") and action[1:].isdigit())

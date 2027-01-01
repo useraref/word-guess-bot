@@ -58,7 +58,7 @@ WORDS = _CURATED | DAILY_WORDS | frozenset(
     if 3 <= len(w) <= 9 and set(w) <= LETTER_SET
 )
 # Use familiar words as answers, while accepting the larger dictionary for guesses.
-_TARGETS = _CURATED | load_words("common")
+_TARGETS = _CURATED | load_words("common") | DAILY_WORDS
 SOLO_TARGETS = tuple(sorted(w for w in _TARGETS if 3 <= len(w) <= 5))
 GROUP_TARGETS = tuple(sorted(w for w in _TARGETS if 6 <= len(w) <= 7))
 
@@ -70,5 +70,8 @@ def difficulty_targets(group: bool, difficulty: str, length: int | None = None) 
         (True, "easy"): (5, 6), (True, "medium"): (6, 7), (True, "hard"): (8, 9),
     }
     low, high = lengths[group, difficulty]
-    return tuple(sorted(w for w in DAILY_WORDS
+    source = DAILY_WORDS
+    if group and difficulty == "hard" and len(source) < 500:
+        source = _TARGETS
+    return tuple(sorted(w for w in source
                         if (len(w) == length if length else low <= len(w) <= high)))

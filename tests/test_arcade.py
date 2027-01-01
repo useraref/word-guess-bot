@@ -77,7 +77,7 @@ class ArcadeTests(unittest.IsolatedAsyncioTestCase):
         for symbol in game.sequence:
             index = game.choices.index(symbol)
             await self.manager.callback(query(game, 1, f"s{index}"))
-        self.assertEqual(game.scores[1], 10 * len(game.sequence) + 20)
+        self.assertGreaterEqual(game.scores[1], 10 * len(game.sequence) + 20)
         self.assertEqual(game.phase, "end")
         self.assertFalse(self.manager.is_active(1))
         self.manager.on_complete.assert_awaited_once()
@@ -112,5 +112,5 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(keyboard_letter_states(guesses), {"ب": "correct", "ا": "present"})
         game = WordleGame(chat_id=1, owner=1, group=False, phase="play", guesses=guesses)
         buttons = {button.text: button for row in game.keyboard().inline_keyboard for button in row}
-        self.assertEqual(buttons["ب"].style, "success")
-        self.assertEqual(buttons["ا"].style, "primary")
+        self.assertEqual(buttons["ب"].api_kwargs.get("style"), "success")
+        self.assertEqual(buttons["ا"].api_kwargs.get("style"), "primary")

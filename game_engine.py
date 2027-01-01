@@ -351,6 +351,10 @@ class GameEngine:
         if question.timeout > 0:
             question.deadline = time.monotonic() + question.timeout
         question.closed = False
+        if session.inactivity_task and session.inactivity_task is not asyncio.current_task() and not session.inactivity_task.done():
+            session.inactivity_task.cancel()
+        if INACTIVITY_TIMEOUT_SECONDS > 0:
+            session.inactivity_task = asyncio.create_task(self._inactivity_timeout(chat_id))
 
         if session.question_task and session.question_task is not asyncio.current_task() and not session.question_task.done():
             session.question_task.cancel()
@@ -469,6 +473,7 @@ class GameEngine:
         if not session:
             return
         session.phase = GamePhase.FINISHED
+        session.finished_at = time.time()
 
         for task in [session.question_task, session.hint_task, session.inactivity_task]:
             if task and task is not asyncio.current_task() and not task.done():
@@ -589,6 +594,7 @@ class GameEngine:
             if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
         session.phase = GamePhase.FINISHED
+        session.finished_at = time.time()
         sorted_players = sorted(session.players.values(), key=lambda p: p.total_score, reverse=True)
         result = "⏹ <b>بازی متوقف شد!</b>"
         if sorted_players:

@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 from telegram import (
     Update,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
 from telegram.ext import (
@@ -26,6 +25,7 @@ from telegram.constants import ParseMode, ChatMemberStatus
 
 import config
 from game_ui import send_rich_card, mode_menu_html, welcome_html, difficulty_html, edit_rich_card, status_html, wordle_mode_html
+from telegram_compat import button as InlineKeyboardButton
 import database as db
 from game_engine import engine, GamePhase
 from wordle_game import wordle

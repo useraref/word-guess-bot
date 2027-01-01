@@ -1,8 +1,9 @@
 import unittest
 from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 from arcade_game import ArcadeManager
-from wordle_game import WordleGame
+from wordle_game import WordleGame, WordleManager
 from test_arcade import query
 
 
@@ -37,4 +38,19 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('tg://user?id=1', game.render())
         self.assertIn('tg://user?id=2', game.render())
         game.guesses.append((1, "انار", ("correct",) * 4))
+        game.turns_used += 1
         self.assertEqual(game.turn, 2)
+
+    async def test_group_timeout_consumes_last_guess_and_ends_round(self):
+        manager = WordleManager()
+        manager._edit = AsyncMock()
+        game = WordleGame(-1, 1, True, players={1: "علی", 2: "مریم"},
+                          phase="play", target="انار", rounds=1, max_guesses=1)
+        manager.games[-1] = game
+        with patch("wordle_game.asyncio.sleep", new=AsyncMock()):
+            manager._arm_expiry(None, game)
+            await game.expiry_task
+        self.assertEqual(game.phase, "end")
+        self.assertEqual(len(game.guesses), 1)
+        self.assertEqual(game.guesses[0][1], "")
+        self.assertFalse(manager.is_active(-1))

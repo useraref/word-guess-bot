@@ -11,6 +11,7 @@ from telegram.error import NetworkError
 import database
 import history_store
 from arcade_game import ArcadeManager, ArcadeGame
+from wordle_words import difficulty_targets
 from daily_words import DAILY_WORDS
 from match_store import record_match
 from recent_words import RecentWords
@@ -57,6 +58,9 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_curated_answers_include_golab(self):
         self.assertIn("گلاب", DAILY_WORDS)
+
+    def test_hard_group_word_pool_is_expanded(self):
+        self.assertGreater(len(difficulty_targets(True, "hard")), 34)
 
     async def test_recent_answers_survive_new_manager(self):
         with tempfile.TemporaryDirectory() as directory:

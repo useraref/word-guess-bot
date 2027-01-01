@@ -17,7 +17,8 @@ class MenuTests(unittest.TestCase):
             for row in keyboard.inline_keyboard:
                 for button in row:
                     self.assertLessEqual(len(button.callback_data.encode()), 64)
-            self.assertTrue(any(b.style for row in keyboard.inline_keyboard for b in row))
+            self.assertTrue(any((getattr(b, "style", None) or b.api_kwargs.get("style"))
+                                for row in keyboard.inline_keyboard for b in row))
 
     def test_member_handler_registered(self):
         app = Application.builder().token("123:TEST").build()

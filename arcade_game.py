@@ -2,15 +2,17 @@
 import asyncio
 import logging
 import random
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from html import escape
 from uuid import uuid4
 
-from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
+from telegram import InlineKeyboardMarkup as Keyboard
 from telegram.error import BadRequest, TelegramError
 
 from game_ui import edit_rich_card, status_html
+from telegram_compat import button as Button
 
 logger = logging.getLogger(__name__)
 SYMBOLS = ("🍎", "🌙", "⭐", "🐱", "🍋", "💎", "🎈", "🌵",
@@ -46,6 +48,11 @@ class ArcadeGame:
     finished: set[int] = field(default_factory=set)
     result: str = ""
     timer: asyncio.Task | None = None
+    deadline: float | None = None
+    opened_at: float | None = None
+    processed_actions: set[tuple[int, str]] = field(default_factory=set)
+    score_saved: bool = False
+    response_started: dict[int, float] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def mention(self, uid):
@@ -65,6 +72,8 @@ class ArcadeGame:
                       f"🔁 {ROUNDS} دور", "برای ورود شرکت را بزنید. شروع با سازنده است."]
         else:
             lines.append(f"🔁 دور {self.round}/{ROUNDS}")
+            if self.phase == "between":
+                lines.append(self.result)
             if self.group:
                 lines.append("👥 " + "، ".join(self.mention(uid) for uid in self.players))
                 if self.phase not in ("end", "stopped", "between"):
@@ -84,8 +93,9 @@ class ArcadeGame:
             if self.phase in ("between", "end", "stopped"):
                 ordered = sorted(self.players, key=lambda uid: -self.scores.get(uid, 0))
                 lines += ["", "🏆 <b>امتیازها</b>"]
+                visible = ordered[:3] if self.phase == "between" else ordered
                 lines += [f"{i}. {self.mention(uid)} · {self.scores.get(uid, 0)}"
-                          for i, uid in enumerate(ordered, 1)]
+                          for i, uid in enumerate(visible, 1)]
         return "\n".join(line for line in lines if line is not None)
 
     def keyboard(self):
@@ -125,6 +135,7 @@ class ArcadeManager:
         if game.timer and game.timer is not asyncio.current_task():
             game.timer.cancel()
         game.timer = None
+        game.deadline = None
 
     async def _edit(self, bot, game):
         if await edit_rich_card(bot, game.chat_id, game.message_id, status_html(game.render()), game.keyboard()):
@@ -138,6 +149,10 @@ class ArcadeManager:
 
     def _later(self, bot, game, delay, expected, transition):
         self._cancel(game)
+        if expected in ("reaction", "memory"):
+            if game.opened_at is None:
+                game.opened_at = time.monotonic()
+            game.deadline = game.opened_at + delay
         async def run():
             try:
                 await asyncio.sleep(delay)
@@ -148,8 +163,16 @@ class ArcadeManager:
                     await transition(bot, game)
             except asyncio.CancelledError:
                 pass
-            except TelegramError as exc:
-                logger.warning("Arcade update failed: %s", exc)
+            except Exception as exc:
+                logger.exception("Arcade update failed: %s", exc)
+                if self.games.get(game.chat_id) is game or self.pending.get(game.token) is game:
+                    game.phase = "stopped"
+                    game.result = "بازی به‌دلیل خطای ارتباطی متوقف شد."
+                    if self.games.get(game.chat_id) is game:
+                        self.games.pop(game.chat_id, None)
+                    self.pending.pop(game.token, None)
+                    self._remember(game)
+                    await self._try_edit(bot, game)
         game.timer = asyncio.create_task(run())
 
     async def open(self, bot, chat_id, message_id, uid, name, mode, group, difficulty="medium"):
@@ -161,7 +184,7 @@ class ArcadeManager:
             game = ArcadeGame(chat_id, message_id, uid, mode, group, {uid: name}, difficulty)
             if group:
                 self.pending[game.token] = game
-                self._later(bot, game, 120, "lobby", self._expire)
+                self._later(bot, game, 300, "lobby", self._expire)
             else:
                 self.games[chat_id] = game
                 self._begin_round(bot, game)
@@ -178,7 +201,7 @@ class ArcadeManager:
         game.result = "زمان انتظار تمام شد."
         self.pending.pop(game.token, None)
         self._remember(game)
-        await self._edit(bot, game)
+        await self._try_edit(bot, game)
 
     def _begin_round(self, bot, game):
         game.round += 1
@@ -188,6 +211,8 @@ class ArcadeManager:
     def _begin_turn(self, bot, game):
         game.progress.clear()
         game.finished.clear()
+        game.response_started.clear()
+        game.processed_actions.clear()
         game.result = ""
         if game.mode == "reaction":
             game.phase = "wait"
@@ -204,11 +229,15 @@ class ArcadeManager:
     async def _show_reaction(self, bot, game):
         game.phase = "reaction"
         self._later(bot, game, LEVELS[game.difficulty][2], "reaction", self._round_timeout)
+        game.opened_at = time.monotonic()
+        game.deadline = game.opened_at + LEVELS[game.difficulty][2]
         await self._try_edit(bot, game)
 
     async def _show_memory(self, bot, game):
         game.phase = "memory"
         self._later(bot, game, LEVELS[game.difficulty][5], "memory", self._round_timeout)
+        game.opened_at = time.monotonic()
+        game.deadline = game.opened_at + LEVELS[game.difficulty][5]
         await self._try_edit(bot, game)
 
     async def _try_edit(self, bot, game):
@@ -216,6 +245,16 @@ class ArcadeManager:
             await self._edit(bot, game)
         except TelegramError as exc:
             logger.warning("Arcade message edit failed: %s", exc)
+
+    async def _transition_failed(self, bot, game, error):
+        logger.exception("Arcade transition failed: %s", error)
+        game.phase = "stopped"
+        game.result = "بازی به‌دلیل خطای ارتباطی متوقف شد."
+        if self.games.get(game.chat_id) is game:
+            self.games.pop(game.chat_id, None)
+        self.pending.pop(game.token, None)
+        self._remember(game)
+        await self._try_edit(bot, game)
 
     async def _round_timeout(self, bot, game):
         await self._finish_turn(bot, game, "⏱ زمان نوبت تمام شد.")
@@ -227,13 +266,13 @@ class ArcadeManager:
             game.result = result
             game.turn_index += 1
             self._later(bot, game, 2, "between_turn", self._next_turn)
-            await self._edit(bot, game)
+            await self._try_edit(bot, game)
         else:
             await self._finish_round(bot, game, result)
 
     async def _next_turn(self, bot, game):
         self._begin_turn(bot, game)
-        await self._edit(bot, game)
+        await self._try_edit(bot, game)
 
     async def _finish_round(self, bot, game, result):
         self._cancel(game)
@@ -242,19 +281,24 @@ class ArcadeManager:
             game.phase = "end"
             self.games.pop(game.chat_id, None)
             self._remember(game)
-            if self.on_complete:
-                try:
-                    await self.on_complete(game)
-                except Exception:
-                    logger.exception("Arcade score persistence failed")
+            await self._save_score(game)
         else:
             game.phase = "between"
             self._later(bot, game, 3, "between", self._next)
-        await self._edit(bot, game)
+        await self._try_edit(bot, game)
+
+    async def _save_score(self, game):
+        if game.score_saved or not self.on_complete:
+            return
+        try:
+            await self.on_complete(game)
+            game.score_saved = True
+        except Exception:
+            logger.exception("Arcade score persistence failed")
 
     async def _next(self, bot, game):
         self._begin_round(bot, game)
-        await self._edit(bot, game)
+        await self._try_edit(bot, game)
 
     async def callback(self, query, can_start=True):
         message = query.message
@@ -310,18 +354,30 @@ class ArcadeManager:
                 else:
                     note, changed = "امکان انجام این کار وجود ندارد.", False
             elif game.phase in ("reaction", "memory") and action.startswith("s") and action[1:].isdigit():
+                if game.deadline is not None and time.monotonic() >= game.deadline:
+                    await query.answer("زمان این نوبت تمام شده است.")
+                    return
+                if (uid, action) in game.processed_actions:
+                    await query.answer("این پاسخ قبلاً ثبت شده است.")
+                    return
                 finished_before = len(game.finished)
                 index = int(action[1:])
                 if (uid not in game.players or (game.group and uid != game.turn_user)
                         or uid in game.finished or index >= len(game.choices)):
                     note, changed = "امکان ثبت پاسخ نیست.", False
                 else:
+                    game.processed_actions.add((uid, action))
                     symbol = game.choices[index]
+                    if uid not in game.scores:
+                        game.scores[uid] = 0
+                    if game.phase == "memory" and game.progress.get(uid, 0) == 0:
+                        game.response_started[uid] = time.monotonic()
                     if game.phase == "reaction":
                         if symbol == game.sequence[0]:
                             game.scores[uid] = game.scores.get(uid, 0) + 50
                             await query.answer("درست بود! +۵۰")
-                            await self._finish_turn(bot, game, f"✅ {game.mention(uid)} درست پاسخ داد.")
+                            elapsed = time.monotonic() - game.opened_at if game.opened_at is not None else 0
+                            await self._finish_turn(bot, game, f"✅ {game.mention(uid)} درست پاسخ داد · {elapsed:.2f} ثانیه")
                             return
                         game.finished.add(uid)
                         note = "پاسخ اشتباه بود."
@@ -340,7 +396,11 @@ class ArcadeManager:
                             note = f"درست · {pos + 1}/{len(game.sequence)}"
                             if pos + 1 == len(game.sequence):
                                 game.finished.add(uid)
-                                game.scores[uid] += 20
+                                started = game.response_started.get(uid, time.monotonic())
+                                elapsed = time.monotonic() - started
+                                speed_bonus = max(0, int(30 * (1 - elapsed / LEVELS[game.difficulty][5])))
+                                game.scores[uid] += 20 + speed_bonus
+                                note = f"درست · +{20 + speed_bonus} امتیاز · {elapsed:.1f} ثانیه"
                     if game.group and uid in game.finished:
                         await query.answer(note or None)
                         await self._finish_turn(bot, game, f"✅ نوبت {game.mention(uid)} پایان یافت.")
@@ -354,7 +414,7 @@ class ArcadeManager:
                 note, changed = "اکنون امکان پاسخ نیست.", False
             await query.answer(note or None)
             if changed:
-                await self._edit(bot, game)
+                await self._try_edit(bot, game)
 
     async def stop(self, bot, chat_id, uid):
         game = self.games.get(chat_id) or next(
