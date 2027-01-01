@@ -163,8 +163,9 @@ class MiniAppService:
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' https://telegram.org; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "connect-src 'self'; font-src 'self' data:; frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data:; "
+            "connect-src 'self'; font-src 'self' data: https://cdn.jsdelivr.net; "
+            "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
         )
         return response
 
@@ -276,6 +277,15 @@ class MiniAppService:
             raise web.HTTPBadRequest(text=f"ظرفیت اتاق باید بین {minimum} تا ۶ نفر باشد.")
         if mode == "spy" and max_players < 3:
             raise web.HTTPBadRequest(text="اتاق جاسوس دست‌کم به ۳ نفر ظرفیت نیاز دارد.")
+        rounds = body.get("rounds", 10)
+        if type(rounds) is not int or not 3 <= rounds <= 10:
+            raise web.HTTPBadRequest(text="تعداد دور باید بین ۳ تا ۱۰ باشد.")
+        word_length = body.get("word_length", 5)
+        if type(word_length) is not int or word_length not in {4, 5, 6, 7}:
+            raise web.HTTPBadRequest(text="تعداد حروف واژه باید ۴ تا ۷ باشد.")
+        difficulty = body.get("difficulty", "easy")
+        if difficulty not in {item.value for item in Difficulty}:
+            raise web.HTTPBadRequest(text="درجه‌ی دشواری معتبر نیست.")
         now = int(time.time())
         async with aiosqlite.connect(self.db_path) as conn:
             for _ in range(5):
@@ -294,8 +304,10 @@ class MiniAppService:
                 "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
                 (room_id, user["id"], user["first_name"], user["username"], now),
             )
+            setup = {"max_players": max_players, "rounds": rounds,
+                     "word_length": word_length, "difficulty": difficulty}
             await conn.execute("UPDATE mini_rooms SET state_json=? WHERE room_id=?",
-                               (json.dumps({"max_players": max_players}, ensure_ascii=False), room_id))
+                               (json.dumps(setup, ensure_ascii=False), room_id))
             await conn.commit()
         return web.json_response(await self._room_view(room_id, user), status=201)
 
@@ -367,7 +379,7 @@ class MiniAppService:
                 await conn.rollback()
                 raise web.HTTPConflict(text=f"برای شروع دست‌کم {minimum} بازیکن لازم است.")
             room_setup = json.loads(room[3] or "{}")
-            state = self._new_game(room[1], players)
+            state = self._new_game(room[1], players, room_setup)
             state["max_players"] = int(room_setup.get("max_players", 6))
             await conn.execute("UPDATE mini_rooms SET status='playing',state_json=?,updated_at=? WHERE room_id=?",
                                (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
@@ -418,7 +430,8 @@ class MiniAppService:
         return [{"id": row[0], "name": row[1], "username": row[2], "score": row[3]}
                 for row in await cursor.fetchall()]
 
-    def _new_game(self, mode: str, players: list[dict]) -> dict:
+    def _new_game(self, mode: str, players: list[dict], settings: dict | None = None) -> dict:
+        settings = settings or {}
         now = time.time()
         if mode == "minesweeper":
             boards = {}
@@ -433,7 +446,8 @@ class MiniAppService:
             spy = secrets.choice(players)["id"]
             return {"phase": "discussion", "location": location, "category": category,
                     "spy_id": spy, "questions": [], "votes": {}, "started_at": now,
-                    "deadline": now + 120}
+                    "deadline": now + 120, "turn_order": [player["id"] for player in players],
+                    "turn_index": 0, "turns_per_player": 2, "pending_question": None}
         if mode == "reaction":
             icons = ["◆", "●", "▲", "✦", "■", "⬟", "✚", "◈"]
             choices = secrets.SystemRandom().sample(icons, 6)
@@ -448,11 +462,15 @@ class MiniAppService:
                     "show_until": now + 4, "deadline": now + 50,
                     "submitted": {}, "started_at": now}
         if mode in {"normal", "blitz", "stealth"}:
-            return self._word_round_state(mode, 1, 10, [])
+            return self._word_round_state(mode, 1, int(settings.get("rounds", 10)), [])
         # Wordle rooms share a hidden target; every player maintains an independent board.
-        word, _, _ = get_word(Difficulty.EASY, length=5)
+        difficulty = Difficulty(settings.get("difficulty", Difficulty.EASY.value))
+        word_length = int(settings.get("word_length", 5))
+        word, _, _ = get_word(difficulty, exclude=set(settings.get("exclude", [])), length=word_length)
         return {"phase": "guess", "answer": word, "guesses": {}, "max_guesses": 6,
-                "started_at": now}
+                "round": 1, "total_rounds": int(settings.get("rounds", 10)),
+                "word_length": word_length, "difficulty": difficulty.value,
+                "round_results": [], "started_at": now}
 
     def _word_round_state(self, mode: str, round_no: int, total_rounds: int,
                           results: list[dict]) -> dict:
@@ -487,6 +505,28 @@ class MiniAppService:
         next_state["max_players"] = state.get("max_players", 6)
         state.clear()
         state.update(next_state)
+
+    def _advance_wordle_round(self, state: dict, players: list[dict], *, winner: dict | None = None) -> None:
+        round_no = int(state.get("round", 1))
+        total = int(state.get("total_rounds", 10))
+        results = list(state.get("round_results", []))
+        results.append({"round": round_no, "word": state["answer"],
+                        "winner_id": winner.get("id") if winner else None,
+                        "winner_name": winner.get("first_name") if winner else None})
+        if round_no >= total:
+            state.update(phase="ended", round=round_no, round_results=results,
+                         answer=state["answer"], result=f"هر {total} دور وردل تمام شد.")
+            return
+        settings = {"difficulty": state.get("difficulty", Difficulty.EASY.value),
+                    "word_length": state.get("word_length", 5), "rounds": total,
+                    "exclude": {item.get("word") for item in results if item.get("word")}}
+        fresh = self._new_game("wordle", players, settings)
+        fresh["round"] = round_no + 1
+        fresh["round_results"] = results
+        fresh["last_result"] = (f"دور {round_no}: {winner['first_name']} واژه را پیدا کرد."
+                                if winner else f"دور {round_no}: فرصت‌ها تمام شد؛ پاسخ «{state['answer']}» بود.")
+        state.clear()
+        state.update(fresh)
 
     async def _apply_action(self, conn, room_id: str, mode: str, state: dict,
                             players: list[dict], user: dict, kind: str, body: dict):
@@ -550,14 +590,26 @@ class MiniAppService:
             return
         if mode == "spy":
             if state.get("phase") == "discussion" and kind == "question":
+                turn_order = state.get("turn_order", [])
+                turn_index = int(state.get("turn_index", 0))
+                if turn_index >= len(turn_order) * int(state.get("turns_per_player", 2)):
+                    raise web.HTTPConflict(text="نوبت‌های پرسش تمام شده؛ رأی‌گیری را آغاز کنید.")
+                if uid != turn_order[turn_index % len(turn_order)]:
+                    raise web.HTTPConflict(text="هنوز نوبت پرسش تو نیست.")
+                if state.get("pending_question") is not None:
+                    raise web.HTTPConflict(text="اول باید بازیکن انتخاب‌شده پاسخ دهد.")
                 text = str(body.get("text", "")).strip()
                 if not text or len(text) > 160:
                     raise web.HTTPBadRequest(text="سؤال باید بین ۱ تا ۱۶۰ نویسه باشد.")
+                target_id = body.get("target_id")
+                if type(target_id) is not int or target_id not in player_ids or target_id == uid:
+                    raise web.HTTPBadRequest(text="برای سؤال، بازیکن دیگری را انتخاب کن.")
                 questions = state.setdefault("questions", [])
                 if sum(1 for item in questions if item["user_id"] == uid) >= 2:
-                    raise web.HTTPConflict(text="برای این دور دو سؤال فرستاده‌ای.")
-                questions.append({"user_id": uid, "name": user["first_name"], "text": text,
-                                  "answers": [], "at": int(time.time())})
+                    raise web.HTTPConflict(text="دو نوبت پرسش خودت را استفاده کرده‌ای.")
+                questions.append({"user_id": uid, "name": user["first_name"], "target_id": target_id,
+                                  "text": text, "answers": [], "at": int(time.time())})
+                state["pending_question"] = len(questions) - 1
                 await conn.execute("INSERT INTO mini_room_events(room_id,user_id,kind,content,created_at) VALUES(?,?,?,?,?)",
                                    (room_id, uid, "question", text, int(time.time())))
                 return
@@ -568,17 +620,36 @@ class MiniAppService:
                 if type(index) is not int or not 0 <= index < len(questions):
                     raise web.HTTPBadRequest(text="این سؤال دیگر در دسترس نیست.")
                 question = questions[index]
-                if uid == question["user_id"]:
-                    raise web.HTTPConflict(text="نویسنده‌ی سؤال نمی‌تواند به سؤال خودش پاسخ دهد.")
+                if index != state.get("pending_question") or uid != question.get("target_id"):
+                    raise web.HTTPConflict(text="این سؤال برای پاسخ تو نیست یا نوبتش گذشته است.")
                 if not answer or len(answer) > 120:
                     raise web.HTTPBadRequest(text="پاسخ باید بین ۱ تا ۱۲۰ نویسه باشد.")
                 answers = question.setdefault("answers", [])
-                if any(item["user_id"] == uid for item in answers):
-                    raise web.HTTPConflict(text="به این سؤال قبلاً پاسخ داده‌ای.")
+                if answers:
+                    raise web.HTTPConflict(text="به این سؤال قبلاً پاسخ داده شده است.")
                 answers.append({"user_id": uid, "name": user["first_name"], "text": answer,
                                 "at": int(time.time())})
+                state["pending_question"] = None
+                state["turn_index"] = int(state.get("turn_index", 0)) + 1
+                if state["turn_index"] >= len(state.get("turn_order", [])) * int(state.get("turns_per_player", 2)):
+                    state["phase"] = "vote"
+                    state["votes"] = {}
+                    state["deadline"] = time.time() + 45
                 await conn.execute("INSERT INTO mini_room_events(room_id,user_id,kind,content,created_at) VALUES(?,?,?,?,?)",
                                    (room_id, uid, "answer", answer, int(time.time())))
+                return
+            if state.get("phase") == "discussion" and kind == "skip_turn":
+                turn_order = state.get("turn_order", [])
+                turn_index = int(state.get("turn_index", 0))
+                if not turn_order or uid != turn_order[turn_index % len(turn_order)]:
+                    raise web.HTTPConflict(text="فقط بازیکنی که نوبتش است می‌تواند رد کند.")
+                if state.get("pending_question") is not None:
+                    raise web.HTTPConflict(text="تا زمانی که سؤال بی‌پاسخ است نمی‌شود نوبت را رد کرد.")
+                state["turn_index"] = turn_index + 1
+                if state["turn_index"] >= len(turn_order) * int(state.get("turns_per_player", 2)):
+                    state["phase"] = "vote"
+                    state["votes"] = {}
+                    state["deadline"] = time.time() + 45
                 return
             if state.get("phase") == "discussion" and kind == "guess_location":
                 if uid != state.get("spy_id"):
@@ -632,6 +703,8 @@ class MiniAppService:
             return
 
         if mode == "wordle" and kind == "guess":
+            if type(body.get("round")) is not int or body["round"] != state.get("round", 1):
+                raise web.HTTPConflict(text="این دور عوض شده؛ صفحه را تازه کن و دوباره حدس بزن.")
             guess = normalise_word(str(body.get("text", "")).strip())
             if len(guess) != len(state["answer"]) or len(guess) > 12:
                 raise web.HTTPBadRequest(text="حدس باید هم‌اندازه‌ی واژه‌ی بازی باشد.")
@@ -645,12 +718,10 @@ class MiniAppService:
                 await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
                                    (points, room_id, uid))
                 state["winner_id"] = uid
-                state["result"] = f"{user['first_name']} واژه را پیدا کرد! +{points}"
-                state["phase"] = "ended"
+                self._advance_wordle_round(state, players, winner=user)
             elif all(len(state["guesses"].get(str(player_id), [])) >= state["max_guesses"]
                      for player_id in player_ids):
-                state["phase"] = "ended"
-                state["result"] = "فرصت حدس همه تمام شد."
+                self._advance_wordle_round(state, players)
             return
 
         if mode == "reaction" and kind == "reaction_pick":
@@ -802,9 +873,20 @@ class MiniAppService:
                 public["location_revealed"] = state.get("location_revealed")
             public["votes_count"] = len(state.get("votes", {}))
             public["questions"] = state.get("questions", [])[-20:]
+            public["turn_index"] = int(state.get("turn_index", 0))
+            public["total_turns"] = len(state.get("turn_order", [])) * int(state.get("turns_per_player", 2))
+            public["current_turn_user_id"] = (
+                state["turn_order"][state["turn_index"] % len(state["turn_order"])]
+                if state.get("phase") == "discussion" and state.get("turn_order")
+                and state.get("turn_index", 0) < len(state["turn_order"]) * int(state.get("turns_per_player", 2))
+                else None
+            )
+            public["pending_question"] = state.get("pending_question")
         if mode == "wordle":
             private["guesses"] = state.get("guesses", {}).get(str(user["id"]), [])
             public["max_guesses"] = state.get("max_guesses", 6)
+            if state.get("phase") == "ended":
+                public["answer_revealed"] = state.get("answer")
         if mode in {"normal", "blitz", "stealth"}:
             private["my_attempts"] = state.get("attempts", {}).get(str(user["id"]), 0)
             if state.get("phase") == "ended":

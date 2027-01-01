@@ -148,8 +148,9 @@ class MiniAppRoomTests(unittest.IsolatedAsyncioTestCase):
         players = [{"id": 101, "name": "آرمان"}, {"id": 202, "name": "سارا"},
                    {"id": 303, "name": "ندا"}]
         state = {"phase": "discussion", "spy_id": 303, "location": "موزه", "category": "فرهنگ",
-                 "questions": [{"user_id": 101, "name": "آرمان", "text": "اینجا شلوغ است؟", "answers": []}],
-                 "votes": {}, "deadline": time.time() + 90}
+                 "questions": [{"user_id": 101, "target_id": 202, "name": "آرمان", "text": "اینجا شلوغ است؟", "answers": []}],
+                 "votes": {}, "deadline": time.time() + 90, "turn_order": [101, 202, 303],
+                 "turn_index": 0, "turns_per_player": 2, "pending_question": 0}
         async with aiosqlite.connect(self.service.db_path) as conn:
             await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
                                (room_id, 101, "spy", "playing", json.dumps(state), 1, 1))
@@ -157,10 +158,29 @@ class MiniAppRoomTests(unittest.IsolatedAsyncioTestCase):
                                              {"id": 202, "first_name": "سارا"}, "question_answer",
                                              {"question_index": 0, "text": "گاهی خلوت می‌شود."})
             self.assertEqual(state["questions"][0]["answers"][0]["user_id"], 202)
+        self.assertEqual(state["turn_index"], 1)
         state["votes"] = {"101": 202, "202": 101}
         self.assertTrue(self.service._spy_won_vote(state))
         state["votes"] = {"101": 303, "202": 303, "303": 101}
         self.assertFalse(self.service._spy_won_vote(state))
+
+    async def test_game_setup_applies_round_and_wordle_preferences(self):
+        normal = self.service._new_game("normal", [{"id": 101}], {"rounds": 4})
+        self.assertEqual(normal["total_rounds"], 4)
+        wordle = self.service._new_game("wordle", [{"id": 101}],
+                                        {"rounds": 3, "word_length": 7, "difficulty": "hard"})
+        self.assertEqual((wordle["word_length"], wordle["total_rounds"], wordle["difficulty"]),
+                         (7, 3, "hard"))
+        self.assertEqual(len(wordle["answer"]), 7)
+
+    async def test_wordle_round_advances_after_correct_guess(self):
+        players = [{"id": 101, "first_name": "آرمان"}, {"id": 202, "first_name": "سارا"}]
+        state = self.service._new_game("wordle", players, {"rounds": 3, "word_length": 5})
+        first_answer = state["answer"]
+        self.service._advance_wordle_round(state, players, winner=players[0])
+        self.assertEqual(state["round"], 2)
+        self.assertNotEqual(state["answer"], first_answer)
+        self.assertEqual(state["round_results"][0]["winner_id"], 101)
 
     async def test_spy_discussion_and_vote_advance_when_players_are_away(self):
         import aiosqlite
