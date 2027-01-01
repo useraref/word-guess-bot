@@ -60,6 +60,21 @@ async def post_init(app: Application) -> None:
                 "Channel gate setup failed for REQUIRED_CHANNEL=%s. Check the channel reference and make the bot an admin: %s",
                 config.REQUIRED_CHANNEL, exc,
             )
+    try:
+        from miniapp import MiniAppService
+        miniapp_service = MiniAppService(app.bot)
+        await miniapp_service.start_server(config.MINIAPP_BIND, config.MINIAPP_PORT)
+        app.bot_data["miniapp_service"] = miniapp_service
+        if config.MINI_APP_URL.startswith("https://"):
+            from telegram import MenuButtonWebApp, WebAppInfo
+            await app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                text="آرکید", web_app=WebAppInfo(url=config.MINI_APP_URL),
+            ))
+            logger.info("Mini App menu button configured for %s", config.MINI_APP_URL)
+        else:
+            logger.error("MINI_APP_URL must use HTTPS; Telegram Mini App button was not configured")
+    except Exception:
+        logger.exception("Mini App server could not be started")
     await history_store.initialize()
     engine.recent.attach(history_store, "words")
     wordle.recent.attach(history_store, "wordle")
@@ -225,6 +240,9 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
+    miniapp_service = app.bot_data.get("miniapp_service")
+    if miniapp_service:
+        await miniapp_service.stop_server()
     await db.close()
     logger.info("Bot shutting down...")
 

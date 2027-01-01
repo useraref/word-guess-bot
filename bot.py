@@ -15,6 +15,8 @@ from telegram import (
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    WebAppInfo,
+    InlineKeyboardButton as TelegramInlineKeyboardButton,
 )
 from telegram.ext import (
     Application,
@@ -252,6 +254,7 @@ async def channel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
         await db.mark_channel_verified(user.id)
         rewarded = await _grant_channel_join_rewards(user, ctx)
         await _delete_group_gate_prompts(user.id, ctx)
+        pending_room_id = ctx.user_data.pop("pending_miniapp_room", None)
         await query.answer("عضویت تأیید شد ✅")
         if query.message:
             try:
@@ -262,6 +265,8 @@ async def channel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
                 await query.edit_message_text(confirmation)
             except TelegramError:
                 pass
+        if pending_room_id:
+            await _resume_miniapp_room(user, ctx, pending_room_id)
     elif allowed is False:
         await query.answer("هنوز عضویت کانال تأیید نشد.", show_alert=True)
     else:
@@ -323,6 +328,7 @@ def _private_main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏆 جدول امتیازات", callback_data="pm_top", style="success"),
         ],
         [InlineKeyboardButton("🟩 وردل", callback_data="wdl:solo", style="success")],
+        [TelegramInlineKeyboardButton("🎮 مینی‌اپ آرکید", web_app=WebAppInfo(url=config.MINI_APP_URL))],
         [InlineKeyboardButton("🪙 کیف پول", callback_data="pm_coins")],
         [InlineKeyboardButton("🚩 گزارش کلمه", callback_data="pm_report")],
         [InlineKeyboardButton("⚡ واکنش سریع", callback_data="arc:open:reaction"),
@@ -330,6 +336,35 @@ def _private_main_menu() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📖 راهنما", callback_data="pm_help")],
     ]
     return InlineKeyboardMarkup(keyboard)
+
+
+def _miniapp_room_url(room_id: str) -> str:
+    return f"{config.MINI_APP_URL.rstrip('/')}?room={room_id}"
+
+
+async def _resume_miniapp_room(user, ctx, room_id: str) -> bool:
+    service = ctx.application.bot_data.get("miniapp_service")
+    if not service:
+        await ctx.bot.send_message(user.id, "مینی‌اپ فعلاً در دسترس نیست؛ کمی بعد دوباره امتحان کن.")
+        return False
+    try:
+        room = await service.join_room({
+            "id": user.id,
+            "first_name": user.first_name or "بازیکن",
+            "username": user.username or "",
+        }, room_id)
+    except Exception as exc:
+        logger.info("Mini App room join failed for %s: %s", user.id, exc)
+        await ctx.bot.send_message(user.id, "این اتاق پیدا نشد، شروع شده یا ظرفیتش تکمیل است.")
+        return False
+    keyboard = InlineKeyboardMarkup([[TelegramInlineKeyboardButton(
+        "بازکردن اتاق در مینی‌اپ", web_app=WebAppInfo(url=_miniapp_room_url(room["room_id"]))
+    )]])
+    await ctx.bot.send_message(
+        user.id, f"✅ وارد اتاق <code>{room['room_id']}</code> شدی. برای دیدن لابی، دکمه را بزن.",
+        parse_mode=PARSE, reply_markup=keyboard,
+    )
+    return True
 
 
 _REPORT_CATEGORIES = {
@@ -428,9 +463,17 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await cmd_wordle(update, ctx)
         return
     user = update.effective_user
+    if user and ctx.args and ctx.args[0].startswith("room_"):
+        room_id = ctx.args[0][5:].upper()
+        if len(room_id) == 16 and all(char in "0123456789ABCDEF" for char in room_id):
+            ctx.user_data["pending_miniapp_room"] = room_id
     if user and update.effective_chat and update.effective_chat.type == "private":
         await db.mark_private_started(user.id)
     if not await _ensure_channel_member(update, ctx):
+        return
+    room_id = ctx.user_data.pop("pending_miniapp_room", None)
+    if room_id:
+        await _resume_miniapp_room(user, ctx, room_id)
         return
     await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
     if await send_rich_card(ctx.bot, update.effective_chat.id,

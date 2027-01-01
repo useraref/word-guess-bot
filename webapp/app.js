@@ -1,0 +1,456 @@
+(() => {
+  "use strict";
+
+  const tg = window.Telegram?.WebApp;
+  const screen = document.getElementById("screen");
+  const connection = document.getElementById("connection-label");
+  const connectionBox = document.querySelector(".connection");
+  const toastBox = document.getElementById("toast");
+  const state = { user: null, modes: {}, room: null, view: "games", timer: null, draft: [] };
+  const glyphs = { normal: "//", blitz: ">>", stealth: "??", wordle: "▦", memory: "::", reaction: "!!", spy: "///" };
+  const accents = { normal: "#55f7ff", blitz: "#ffc45a", stealth: "#a994ff", wordle: "#c8ff63", memory: "#7cf0a4", reaction: "#ff9b5a", spy: "#ff51d5" };
+
+  tg?.ready();
+  tg?.expand();
+  if (tg?.setHeaderColor) tg.setHeaderColor("#0a0818");
+  if (tg?.setBackgroundColor) tg.setBackgroundColor("#0a0818");
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function button(text, cls, onClick, disabled = false) {
+    const node = el("button", `button ${cls || ""}`, text);
+    node.type = "button";
+    node.disabled = Boolean(disabled);
+    node.addEventListener("click", onClick);
+    return node;
+  }
+  function toast(message) {
+    toastBox.textContent = message;
+    toastBox.classList.add("show");
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => toastBox.classList.remove("show"), 2600);
+    tg?.HapticFeedback?.notificationOccurred?.("error");
+  }
+  function haptic(kind = "light") { tg?.HapticFeedback?.impactOccurred?.(kind); }
+  function setOnline(online) {
+    connection.textContent = online ? "اتصال پایدار" : "اتصال قطع شد";
+    connectionBox.classList.toggle("offline", !online);
+  }
+  function authHeaders() {
+    return { "Authorization": `tma ${tg?.initData || ""}`, "Content-Type": "application/json" };
+  }
+  async function api(path, options = {}) {
+    const response = await fetch(path, {
+      method: options.method || "GET",
+      headers: authHeaders(),
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      cache: "no-store",
+    });
+    let data;
+    try { data = await response.json(); }
+    catch { data = { message: await response.text() }; }
+    if (response.status === 403 && data?.error === "channel_required") {
+      showChannelGate(data);
+      const err = new Error(data.message || "عضویت در کانال لازم است.");
+      err.gate = true;
+      throw err;
+    }
+    if (!response.ok) {
+      const message = data.message || data.error || "ارتباط با سرور ناموفق بود.";
+      throw new Error(message);
+    }
+    setOnline(true);
+    return data;
+  }
+  function clearScreen() { screen.replaceChildren(); }
+  function sectionTitle(title, code) {
+    const row = el("div", "section-heading");
+    row.append(el("h2", "", title), el("span", "", code));
+    return row;
+  }
+  function showChannelGate(data) {
+    stopPolling();
+    clearScreen();
+    const panel = el("section", "panel");
+    panel.append(el("div", "micro-label", "ACCESS CONTROL // 01"), el("h2", "", "ورود به آرکید"),
+      el("p", "muted", data.message || "برای ادامه باید عضو کانال شوی."));
+    const actions = el("div", "button-row");
+    if (data.join_url) actions.append(button("عضویت در کانال", "primary", () => openTelegramLink(data.join_url)));
+    actions.append(button("بررسی دوباره", "", () => bootstrap(true)));
+    panel.append(actions);
+    screen.append(panel);
+  }
+  function openTelegramLink(url) {
+    if (tg?.openTelegramLink) tg.openTelegramLink(url);
+    else window.open(url, "_blank", "noopener,noreferrer");
+  }
+  function renderHome() {
+    stopPolling();
+    state.room = null;
+    state.view = "games";
+    clearScreen();
+    const hero = el("section", "hero");
+    const content = el("div", "hero-content");
+    content.append(el("div", "eyebrow", "PLAYER ONE // READY"));
+    const title = el("h1");
+    title.append(document.createTextNode("بازی شروع می‌شود، "));
+    title.append(el("span", "", "همین‌جا"));
+    content.append(title, el("p", "", "مودت را انتخاب کن، اتاق بساز و لینک اختصاصی را برای گروه بفرست."),
+      el("div", "hero-chip", "▰ ARCADE / SOCIAL / LIVE"));
+    hero.append(content);
+    screen.append(hero, sectionTitle("انتخاب مود", "7 GAME MODES"));
+    const grid = el("section", "mode-grid");
+    Object.entries(state.modes).forEach(([key, info]) => {
+      const card = el("button", `mode-card ${key === "spy" ? "spy-feature" : ""}`);
+      card.type = "button";
+      card.style.setProperty("--accent", accents[key] || "#55f7ff");
+      card.append(el("div", "mode-code", glyphs[key] || "##"), el("h3", "", info.name), el("p", "", info.sub),
+        el("span", "mode-players", info.players));
+      if (key === "spy") card.append(el("span", "spy-seal", "?"));
+      card.addEventListener("click", () => openMode(key));
+      grid.append(card);
+    });
+    screen.append(grid);
+    setDock("games");
+  }
+  function openMode(key) {
+    const info = state.modes[key];
+    if (!info) return;
+    haptic();
+    clearScreen();
+    const panel = el("section", "panel");
+    const head = el("div", "panel-title");
+    head.append(el("h2", "", info.name), el("span", "micro-label", `MODE // ${key.toUpperCase()}`));
+    panel.append(head, el("p", "muted", info.sub));
+    const label = el("label", "field-label", "ظرفیت اتاق");
+    const select = document.createElement("select");
+    select.className = "field";
+    select.dataset.focusKey = "max-players";
+    for (let count = key === "spy" ? 3 : 2; count <= 6; count++) {
+      const option = document.createElement("option");
+      option.value = String(count);
+      option.textContent = `${count} بازیکن`;
+      if (count === 6) option.selected = true;
+      select.append(option);
+    }
+    panel.append(label, select, el("p", "muted", key === "spy"
+      ? "جاسوس به‌صورت مخفی انتخاب می‌شود؛ شهروندها مکان را می‌دانند و باید جاسوس را پیدا کنند."
+      : "اتاق خصوصی با کد کوتاه ساخته می‌شود. بازیکنان با پیوند اختصاصی وارد می‌شوند."));
+    const actions = el("div", "button-row");
+    actions.append(button("ساخت اتاق", "primary", async () => {
+      try {
+        const room = await api("/api/rooms", { method: "POST", body: { mode: key, max_players: Number(select.value) } });
+        state.room = room;
+        setRoomUrl(room.room_id);
+        renderRoom(room);
+      } catch (error) { if (!error.gate) toast(error.message); }
+    }));
+    actions.append(button("بازگشت", "ghost", renderHome));
+    panel.append(actions);
+    screen.append(panel);
+  }
+  function setRoomUrl(roomId) {
+    const url = new URL(window.location.href);
+    url.searchParams.set("room", roomId);
+    history.replaceState({}, "", url);
+  }
+  function clearRoomUrl() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("room");
+    history.replaceState({}, "", url);
+  }
+  function setDock(active) {
+    document.querySelectorAll(".dock-item").forEach(item => item.classList.toggle("active", item.dataset.view === active));
+  }
+  async function openRoomByCode(code) {
+    const normalized = String(code || "").trim().toUpperCase();
+    if (!/^[0-9A-F]{16}$/.test(normalized)) { toast("کد اتاق باید ۱۶ نویسه باشد."); return; }
+    try {
+      const room = await api(`/api/rooms/${normalized}/join`, { method: "POST", body: {} });
+      state.room = room;
+      setRoomUrl(room.room_id);
+      renderRoom(room);
+    } catch (error) { if (!error.gate) toast(error.message); }
+  }
+  async function refreshRoom() {
+    if (!state.room) return;
+    try {
+      const room = await api(`/api/rooms/${state.room.room_id}`);
+      if (!state.room || state.room.room_id !== room.room_id) return;
+      state.room = room;
+      if (state.view === "room") renderRoom(room, true);
+    } catch (error) {
+      setOnline(false);
+      if (error.gate) return;
+    }
+  }
+  function startPolling() {
+    stopPolling();
+    state.timer = setInterval(refreshRoom, 1800);
+  }
+  function stopPolling() { if (state.timer) clearInterval(state.timer); state.timer = null; }
+  function renderRoom(room, preserveInput = false) {
+    state.view = "room";
+    setDock("room");
+    const focus = preserveInput ? document.activeElement : null;
+    const focusKey = focus?.dataset?.focusKey;
+    const focusValue = focus && "value" in focus ? focus.value : null;
+    clearScreen();
+    const panel = el("section", "panel");
+    const head = el("div", "panel-title");
+    head.append(el("h2", "", room.mode_info.name), el("span", "status-badge", room.status === "lobby" ? "در انتظار" : room.status === "playing" ? "در حال بازی" : "پایان"));
+    panel.append(head);
+    const code = el("div", "room-code", room.room_id);
+    code.setAttribute("aria-label", `کد اتاق ${room.room_id}`);
+    panel.append(code);
+    const share = el("div", "button-row");
+    share.append(button("اشتراک لینک اتاق", "", () => shareRoom(room)));
+    share.append(button("کپی کد", "ghost", async () => {
+      try { await navigator.clipboard.writeText(room.room_id); toast("کد اتاق کپی شد."); }
+      catch { toast(`کد اتاق: ${room.room_id}`); }
+    }));
+    panel.append(share);
+    panel.append(sectionTitle(`بازیکنان ${room.players.length}/6`, `MIN ${room.min_players}`));
+    const list = el("div", "player-list");
+    room.players.forEach((player, index) => {
+      const row = el("div", "player-row");
+      const tag = el("div", "player-tag");
+      tag.append(el("span", "player-index", String(index + 1).padStart(2, "0")), el("span", "", player.name));
+      row.append(tag);
+      if (player.id === room.owner_id) row.append(el("span", "owner-badge", "سازنده"));
+      else if (room.status !== "lobby") row.append(el("span", "micro-label", `${player.score} PTS`));
+      list.append(row);
+    });
+    panel.append(list);
+    if (room.status === "lobby") {
+      const start = button("شروع بازی", "primary", async () => {
+        try { const updated = await api(`/api/rooms/${room.room_id}/start`, { method: "POST", body: {} }); state.room = updated; renderRoom(updated); }
+        catch (error) { if (!error.gate) toast(error.message); }
+      }, !room.is_owner || room.players.length < room.min_players);
+      panel.append(start);
+      if (room.is_owner && room.players.length < room.min_players) panel.append(el("p", "muted", `برای شروع ${room.min_players} بازیکن لازم است.`));
+      panel.append(button("خروج به فهرست مودها", "ghost", () => { state.room = null; clearRoomUrl(); renderHome(); }));
+    } else {
+      panel.append(renderGame(room));
+    }
+    screen.append(panel);
+    if (focusKey) {
+      const restored = screen.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`);
+      if (restored) { if (focusValue !== null) restored.value = focusValue; restored.focus({ preventScroll: true }); }
+    }
+    if (room.status === "lobby" || room.status === "playing") startPolling(); else stopPolling();
+  }
+  function shareRoom(room) {
+    const text = `برای بازی ${room.mode_info.name} وارد اتاق واژه‌لند شو`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(room.invite_url)}&text=${encodeURIComponent(text)}`;
+    if (tg?.openTelegramLink) tg.openTelegramLink(shareUrl);
+    else if (navigator.share) navigator.share({ title: "اتاق واژه‌لند", text, url: room.invite_url }).catch(() => {});
+    else navigator.clipboard?.writeText(room.invite_url).then(() => toast("پیوند اتاق کپی شد.")).catch(() => toast(room.invite_url));
+  }
+  function action(room, body) {
+    return api(`/api/rooms/${room.room_id}/action`, { method: "POST", body })
+      .then(updated => { state.room = updated; renderRoom(updated); haptic("medium"); })
+      .catch(error => { if (!error.gate) toast(error.message); });
+  }
+  function renderGame(room) {
+    const section = el("section", "game-stage");
+    const stateData = room.state || {};
+    if (room.status === "ended" || stateData.phase === "ended") {
+      section.append(el("div", "result-banner", stateData.result || "بازی به پایان رسید."));
+      if (room.mode === "spy") {
+        const spy = room.players.find(player => player.id === stateData.spy_revealed);
+        section.append(el("p", "muted", `جاسوس: ${spy?.name || "—"}  ·  مکان: ${stateData.location_revealed || "—"}`));
+      }
+      section.append(button("بازگشت به مودها", "ghost", () => { state.room = null; clearRoomUrl(); renderHome(); }));
+      return section;
+    }
+    if (room.mode === "spy") return renderSpy(room, section);
+    if (room.mode === "reaction") return renderReaction(room, section);
+    if (room.mode === "memory") return renderMemory(room, section);
+    if (room.mode === "wordle") return renderWordle(room, section);
+    return renderWordRace(room, section);
+  }
+  function renderWordRace(room, section) {
+    const prompt = room.state.prompt || "";
+    section.append(el("div", "micro-label", room.mode === "blitz" ? "TIME ATTACK // 12 SEC" : room.mode === "stealth" ? "COVER STORY // GUESS" : "WORD RACE // FIRST HIT"));
+    section.append(el("h3", "", room.mode === "stealth" ? "از روی توضیح حدس بزن" : "واژه را سریع پیدا کن"));
+    section.append(el("div", "sequence-strip", prompt));
+    section.append(el("p", "muted", `حدس‌های باقی‌مانده‌ی تو: ${Math.max(0, 5 - Number(room.state.my_attempts || 0))}`));
+    const input = el("input", "field"); input.dataset.focusKey = "guess"; input.placeholder = "پاسخت را بنویس"; input.maxLength = 80; input.autocomplete = "off";
+    input.addEventListener("keydown", event => { if (event.key === "Enter") submit(); });
+    const submit = () => { const text = input.value.trim(); if (text) action(room, { kind: "guess", text }); };
+    section.append(input, button("ثبت حدس", "primary", submit));
+    if (room.mode === "stealth") section.append(el("p", "muted", "حروف پاسخ نمایش داده نمی‌شوند؛ فقط توضیح را ببین."));
+    return section;
+  }
+  function renderWordle(room, section) {
+    section.append(el("div", "micro-label", "WORDLE // SHARED TARGET"), el("h3", "", "واژه‌ی پنج‌حرفی را پیدا کن"));
+    const guesses = room.private.guesses || [];
+    const grid = el("div", "guess-grid");
+    for (let row = 0; row < room.state.max_guesses; row++) {
+      const line = el("div", "guess-row");
+      const guess = guesses[row];
+      for (let col = 0; col < 5; col++) {
+        const tile = el("span", `guess-tile ${guess ? guess.tiles[col] : ""}`, guess ? [...guess.word][col] : "");
+        line.append(tile);
+      }
+      grid.append(line);
+    }
+    section.append(grid);
+    if (room.state.phase !== "ended" && guesses.length < room.state.max_guesses) {
+      const input = el("input", "field"); input.dataset.focusKey = "guess"; input.maxLength = 5; input.autocomplete = "off"; input.placeholder = "واژه‌ی پنج‌حرفی";
+      const submit = () => { if (input.value.trim()) action(room, { kind: "guess", text: input.value.trim() }); };
+      input.addEventListener("keydown", event => { if (event.key === "Enter") submit(); });
+      section.append(input, button("ثبت حدس", "primary", submit));
+    }
+    section.append(el("p", "muted", `فرصت‌های استفاده‌شده: ${guesses.length}/${room.state.max_guesses}`));
+    return section;
+  }
+  function renderReaction(room, section) {
+    section.append(el("div", "micro-label", "REACTION // FIRST CLICK WINS"), el("h3", "", "نماد هدف را پیدا کن"));
+    section.append(el("div", "sequence-strip", room.state.target || "…"));
+    section.append(el("p", "muted", `پاسخ‌ها: ${room.state.responded_count || 0}/${room.players.length} · سریع‌ترها امتیاز بیشتری می‌گیرند.`));
+    const grid = el("div", "symbol-grid");
+    (room.state.choices || []).forEach((symbol, index) => {
+      const pick = button(symbol, "symbol-button", () => action(room, { kind: "reaction_pick", index }), room.private.responded);
+      grid.append(pick);
+    });
+    section.append(grid);
+    return section;
+  }
+  function renderMemory(room, section) {
+    section.append(el("div", "micro-label", "MEMORY // PATTERN LOCK"), el("h3", "", "الگو را بازسازی کن"));
+    if (room.state.phase === "show") {
+      section.append(el("p", "muted", "چند لحظه نگاه کن؛ بعد نمادها پنهان می‌شوند."));
+      section.append(el("div", "sequence-strip", (room.state.sequence || []).join("  ")));
+    } else {
+      section.append(el("p", "muted", `الگو را به همان ترتیب انتخاب کن. پاسخ‌ها: ${room.state.submitted_count || 0}/${room.players.length}`));
+      const strip = el("div", "sequence-strip", state.draft.join("  ") || "—  —  —  —");
+      section.append(strip);
+      const grid = el("div", "symbol-grid");
+      (room.state.choices || []).forEach(symbol => {
+        grid.append(button(symbol, "symbol-button", () => {
+          if (state.draft.length < 4) state.draft.push(symbol);
+          renderRoom(room, true);
+        }, room.private.submitted !== null && room.private.submitted !== undefined));
+      });
+      section.append(grid);
+      const controls = el("div", "button-row");
+      controls.append(button("پاک‌کردن", "ghost", () => { state.draft = []; renderRoom(room); }));
+      controls.append(button("ثبت الگو", "primary", () => {
+        if (state.draft.length !== 4) { toast("چهار نماد را انتخاب کن."); return; }
+        action(room, { kind: "memory_submit", sequence: [...state.draft] });
+        state.draft = [];
+      }, room.private.submitted !== null && room.private.submitted !== undefined));
+      section.append(controls);
+    }
+    return section;
+  }
+  function renderSpy(room, section) {
+    const current = room.private || {};
+    const phase = room.state.phase;
+    section.append(el("div", "micro-label", `SPY PROTOCOL // ${String(phase || "").toUpperCase()}`));
+    if (current.role) {
+      const role = el("div", `role-card ${current.role === "civilian" ? "civilian" : ""}`);
+      role.append(el("small", "", current.role === "spy" ? "IDENTITY // CLASSIFIED" : "CITIZEN // LOCATION FOUND"),
+        el("strong", "", current.role === "spy" ? "تو جاسوسی" : current.location || "—"),
+        el("p", "", current.role === "spy" ? "با سؤال‌ها مکان را کشف کن؛ یا قبل از رأی، آن را حدس بزن." : "با سؤال‌های هوشمندانه جاسوس را پیدا کنید."));
+      section.append(role);
+    }
+    if (phase === "discussion") {
+      section.append(el("p", "muted", `دسته: ${current.category || "مخفی"} · هر بازیکن حداکثر دو سؤال می‌پرسد.`));
+      const feed = el("div", "feed");
+      (room.state.questions || []).forEach(item => {
+        const line = el("div", "feed-item"); line.append(el("strong", "", item.name), document.createTextNode(item.text)); feed.append(line);
+      });
+      if (!feed.childNodes.length) feed.append(el("div", "empty-state", "اتاق ساکت است؛ اولین سؤال را بپرس."));
+      section.append(feed);
+      const question = el("input", "field"); question.dataset.focusKey = "spy-question"; question.maxLength = 160; question.placeholder = "یک سؤال کوتاه برای بازیکنان…";
+      const ask = () => { const text = question.value.trim(); if (text) action(room, { kind: "question", text }); };
+      question.addEventListener("keydown", event => { if (event.key === "Enter") ask(); });
+      section.append(question, button("ارسال سؤال", "", ask));
+      if (current.role === "spy") {
+        const guess = el("input", "field"); guess.dataset.focusKey = "spy-guess"; guess.maxLength = 60; guess.placeholder = "حدس مکان؛ فقط برای جاسوس";
+        section.append(guess, button("حدس مکان", "pink", () => { if (guess.value.trim()) action(room, { kind: "guess_location", text: guess.value.trim() }); }));
+      }
+      if (room.is_owner) section.append(button("شروع رأی‌گیری", "primary", () => action(room, { kind: "start_vote"})));
+    } else if (phase === "vote") {
+      section.append(el("p", "muted", `به نظرت جاسوس کیست؟ رأی ثبت‌شده: ${room.state.votes_count || 0}/${room.players.length}`));
+      const choices = el("div", "vote-grid");
+      room.players.filter(player => player.id !== room.user_id).forEach(player => {
+        const vote = button(player.name, `vote-button ${room.state.my_vote === player.id ? "selected" : ""}`,
+          () => action(room, { kind: "vote", target_id: player.id }), room.state.my_vote !== null && room.state.my_vote !== undefined);
+        choices.append(vote);
+      });
+      section.append(choices);
+    } else if (phase === "ended") {
+      section.append(el("div", "result-banner", room.state.result || "بازی تمام شد."));
+    }
+    return section;
+  }
+  function showRoomTab() {
+    state.view = "room";
+    setDock("room");
+    if (state.room) { renderRoom(state.room); return; }
+    stopPolling(); clearScreen();
+    const panel = el("section", "panel");
+    panel.append(el("div", "micro-label", "ROOM TERMINAL // JOIN"), el("h2", "", "ورود با کد اتاق"),
+      el("p", "muted", "کد شانزده‌رقمی لینک اتاق را وارد کن؛ ورود به اتاق به عضویت کانال نیاز دارد."));
+    const input = el("input", "field"); input.dataset.focusKey = "room-code"; input.maxLength = 16; input.placeholder = "مثلاً 4A91C0F2B7D3E5A6"; input.autocomplete = "off"; input.style.direction = "ltr"; input.style.textAlign = "center";
+    input.addEventListener("input", () => { input.value = input.value.toUpperCase().replace(/[^0-9A-F]/g, ""); });
+    input.addEventListener("keydown", event => { if (event.key === "Enter") openRoomByCode(input.value); });
+    panel.append(input, button("ورود به اتاق", "primary", () => openRoomByCode(input.value)));
+    screen.append(panel);
+  }
+  function showProfile() {
+    state.view = "profile"; setDock("profile"); stopPolling(); clearScreen();
+    const panel = el("section", "panel");
+    panel.append(el("div", "micro-label", "PLAYER DATA // VERIFIED"), el("h2", "", state.user?.first_name || "بازیکن"),
+      el("p", "muted", state.user?.username ? `@${state.user.username}` : `شناسه تلگرام ${state.user?.id || "—"}`),
+      el("div", "result-banner", "اتاق‌ها و نقش‌های مخفی با تأیید هویت تلگرام نگهداری می‌شوند."),
+      button("بازگشت به مودها", "ghost", renderHome));
+    screen.append(panel);
+  }
+  function showInviteRoom(roomId) {
+    return api(`/api/rooms/${roomId}/join`, { method: "POST", body: {} });
+  }
+  async function bootstrap(recheck = false) {
+    try {
+      const response = await api("/api/me");
+      state.user = response.user; state.modes = response.modes;
+      if (!recheck) {
+        const roomId = new URLSearchParams(window.location.search).get("room");
+        if (roomId && /^[0-9A-Fa-f]{16}$/.test(roomId)) {
+          const room = await showInviteRoom(roomId.toUpperCase());
+          state.room = room; setRoomUrl(room.room_id); renderRoom(room); return;
+        }
+      }
+      renderHome();
+    } catch (error) {
+      setOnline(false);
+      if (error.gate) return;
+      clearScreen();
+      const panel = el("section", "panel");
+      panel.append(el("div", "micro-label", "CONNECTION ERROR // RETRY"), el("h2", "", "مینی‌اپ داخل تلگرام باز نشد"),
+        el("p", "muted", error.message || "لطفاً مینی‌اپ را از دکمه‌ی ربات در تلگرام باز کن."),
+        button("تلاش دوباره", "primary", () => bootstrap(true)));
+      screen.append(panel);
+    }
+  }
+
+  document.getElementById("home-button").addEventListener("click", () => { state.room = null; clearRoomUrl(); renderHome(); });
+  document.querySelectorAll(".dock-item").forEach(item => item.addEventListener("click", () => {
+    if (item.dataset.view === "games") renderHome();
+    else if (item.dataset.view === "room") showRoomTab();
+    else showProfile();
+  }));
+  tg?.BackButton?.onClick?.(() => {
+    if (state.room) { state.room = null; clearRoomUrl(); renderHome(); }
+    else renderHome();
+  });
+  bootstrap();
+})();

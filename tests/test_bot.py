@@ -20,7 +20,10 @@ class MenuTests(unittest.TestCase):
         for keyboard in (_mode_keyboard(), _difficulty_keyboard(), _private_main_menu()):
             for row in keyboard.inline_keyboard:
                 for button in row:
-                    self.assertLessEqual(len(button.callback_data.encode()), 64)
+                    if button.callback_data is not None:
+                        self.assertLessEqual(len(button.callback_data.encode()), 64)
+                    else:
+                        self.assertIsNotNone(button.web_app)
             self.assertTrue(any((getattr(b, "style", None) or b.api_kwargs.get("style"))
                                 for row in keyboard.inline_keyboard for b in row))
 

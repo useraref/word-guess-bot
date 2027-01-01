@@ -4,6 +4,9 @@ services:
     container_name: word-guess-bot
     environment:
       - BOT_TOKEN=${BOT_TOKEN}
+      - MINI_APP_URL=${MINI_APP_URL:-https://game.byaref.icu/}
+      - MINIAPP_BIND=0.0.0.0
+      - MINIAPP_PORT=8081
       - ADMIN_IDS=${ADMIN_IDS:-}
       - TOTAL_QUESTIONS=${TOTAL_QUESTIONS:-10}
       - QUESTION_DELAY_SECONDS=${QUESTION_DELAY_SECONDS:-3}
@@ -15,6 +18,8 @@ services:
       - STREAK_BONUS=${STREAK_BONUS:-3}
     volumes:
       - bot-data:/data
+    ports:
+      - "127.0.0.1:8081:8081"
     restart: unless-stopped
     logging:
       driver: "json-file"

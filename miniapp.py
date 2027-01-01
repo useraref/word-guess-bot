@@ -1,0 +1,646 @@
+"""Secure Telegram Mini App API and persistent multiplayer rooms."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+import aiosqlite
+from aiohttp import web
+
+import config
+from word_db import Difficulty, get_stealth_word, get_word, normalise_word, verify_guess
+from wordle_game import evaluate
+
+logger = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parent / "webapp"
+MODES = {
+    "normal": {"name": "عادی", "sub": "حدس واژه با سرعت گروه", "players": "۲ تا ۶"},
+    "blitz": {"name": "بلیتز", "sub": "واژه، زمان کمتر، امتیاز بیشتر", "players": "۲ تا ۶"},
+    "stealth": {"name": "استتار", "sub": "حل واژه از روی توضیح", "players": "۲ تا ۶"},
+    "wordle": {"name": "وردل", "sub": "رنگ حروف را کشف کن", "players": "۲ تا ۶"},
+    "memory": {"name": "حافظه", "sub": "الگوی نمادها را به خاطر بسپار", "players": "۲ تا ۶"},
+    "reaction": {"name": "واکنش سریع", "sub": "هم‌زمان بزن؛ سریع‌تر امتیاز بگیر", "players": "۲ تا ۶"},
+    "spy": {"name": "جاسوس", "sub": "جاسوس را پیدا کنید یا مکان را حدس بزنید", "players": "۳ تا ۶"},
+}
+LOCATIONS = [
+    ("سینما", "تفریح"), ("فرودگاه", "سفر"), ("بیمارستان", "مکان عمومی"),
+    ("ایستگاه قطار", "سفر"), ("رستوران", "غذا"), ("مدرسه", "آموزش"),
+    ("استادیوم", "ورزش"), ("کتابخانه", "فرهنگ"), ("پارک آبی", "تفریح"),
+    ("هتل", "سفر"), ("کارگاه نجاری", "کار"), ("موزه", "فرهنگ"),
+    ("سوپرمارکت", "خرید"), ("ایستگاه آتش‌نشانی", "خدمات"),
+]
+
+
+def validate_init_data(init_data: str, bot_token: str, *, now: int | None = None,
+                       max_age: int = 86_400) -> dict:
+    """Validate Telegram WebApp initData according to Telegram's HMAC scheme."""
+    if not init_data or len(init_data) > 16_384:
+        raise ValueError("missing initData")
+    pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+    values: dict[str, str] = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("duplicate initData field")
+        values[key] = value
+    received_hash = values.pop("hash", "")
+    if len(received_hash) != 64:
+        raise ValueError("invalid initData hash")
+    check_string = "\n".join(f"{key}={values[key]}" for key in sorted(values))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    expected_hash = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(received_hash, expected_hash):
+        raise ValueError("initData signature mismatch")
+    current = int(time.time()) if now is None else now
+    try:
+        auth_date = int(values["auth_date"])
+        user = json.loads(values["user"])
+        user_id = int(user["id"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid initData user or auth_date") from exc
+    if auth_date > current + 60 or current - auth_date > max_age:
+        raise ValueError("expired initData")
+    if user_id <= 0:
+        raise ValueError("invalid user")
+    return {"id": user_id, "first_name": str(user.get("first_name", "بازیکن"))[:80],
+            "username": str(user.get("username", ""))[:64]}
+
+
+class MiniAppService:
+    def __init__(self, bot, *, db_path: str | None = None):
+        self.bot = bot
+        self.db_path = db_path
+        if self.db_path is None:
+            from database import DB_PATH
+            self.db_path = DB_PATH
+        self.bot_username = ""
+        self._member_cache: dict[int, tuple[float, bool]] = {}
+        self._rates: dict[int, deque[float]] = defaultdict(deque)
+        self._init_lock = asyncio.Lock()
+        self._rate_lock = asyncio.Lock()
+        self._runner: web.AppRunner | None = None
+
+    async def initialize(self):
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.executescript("""
+            CREATE TABLE IF NOT EXISTS mini_rooms (
+                room_id TEXT PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'lobby',
+                state_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mini_room_players (
+                room_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                first_name TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                score INTEGER NOT NULL DEFAULT 0,
+                joined_at INTEGER NOT NULL,
+                PRIMARY KEY(room_id, user_id),
+                FOREIGN KEY(room_id) REFERENCES mini_rooms(room_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS mini_room_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mini_room_events ON mini_room_events(room_id, event_id);
+            """)
+            await conn.commit()
+
+    async def start_server(self, bind: str, port: int):
+        await self.initialize()
+        me = await self.bot.get_me()
+        self.bot_username = me.username or ""
+        app = web.Application(client_max_size=16_384, middlewares=[self._security_headers])
+        app.router.add_get("/health", self.health)
+        app.router.add_get("/api/me", self.api_me)
+        app.router.add_get("/api/modes", self.api_modes)
+        app.router.add_post("/api/rooms", self.api_create_room)
+        app.router.add_get("/api/rooms/{room_id}", self.api_room)
+        app.router.add_post("/api/rooms/{room_id}/join", self.api_join_room)
+        app.router.add_post("/api/rooms/{room_id}/start", self.api_start_room)
+        app.router.add_post("/api/rooms/{room_id}/action", self.api_action)
+        app.router.add_get("/", self.static_index)
+        app.router.add_get("/{asset:.*}", self.static_asset)
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, bind, port)
+        await site.start()
+        logger.info("Mini App API listening on %s:%s", bind, port)
+
+    async def stop_server(self):
+        if self._runner:
+            await self._runner.cleanup()
+            self._runner = None
+
+    @web.middleware
+    async def _security_headers(self, request, handler):
+        if request.path.startswith("/api/"):
+            try:
+                response = await handler(request)
+            except web.HTTPException as exc:
+                response = exc
+            response.headers["Cache-Control"] = "no-store"
+        else:
+            try:
+                response = await handler(request)
+            except web.HTTPException as exc:
+                response = exc
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' https://telegram.org; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self'; font-src 'self' data:; frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
+        )
+        return response
+
+    async def health(self, _request):
+        return web.json_response({"ok": True})
+
+    async def static_index(self, _request):
+        return web.FileResponse(ROOT / "index.html", headers={"Cache-Control": "no-cache"})
+
+    async def static_asset(self, request):
+        name = request.match_info["asset"]
+        if name not in {"app.js", "style.css"}:
+            raise web.HTTPNotFound()
+        path = (ROOT / name).resolve()
+        if path.parent != ROOT.resolve():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+
+    def _init_user(self, request) -> dict:
+        header = request.headers.get("Authorization", "")
+        if not header.startswith("tma "):
+            raise web.HTTPUnauthorized(text="مینی‌اپ را از داخل تلگرام باز کن.")
+        try:
+            user = validate_init_data(header[4:], config.BOT_TOKEN)
+        except ValueError as exc:
+            raise web.HTTPUnauthorized(text="اطلاعات نشست تلگرام معتبر یا تازه نیست؛ مینی‌اپ را دوباره باز کن.") from exc
+        return user
+
+    async def _rate_limit(self, user_id: int):
+        now = time.monotonic()
+        async with self._rate_lock:
+            bucket = self._rates[user_id]
+            while bucket and bucket[0] < now - 60:
+                bucket.popleft()
+            if len(bucket) >= 120:
+                raise web.HTTPTooManyRequests(text="درخواست‌ها زیاد است؛ چند لحظه صبر کن.")
+            bucket.append(now)
+
+    async def _authorized(self, request) -> dict:
+        user = self._init_user(request)
+        await self._rate_limit(user["id"])
+        if not config.REQUIRED_CHANNEL:
+            return user
+        cached = self._member_cache.get(user["id"])
+        if cached and cached[0] > time.monotonic() and cached[1]:
+            return user
+        try:
+            member = await self.bot.get_chat_member(config.required_channel_id(), user["id"])
+        except Exception as exc:
+            logger.warning("Mini App channel membership check failed: %s", exc)
+            raise web.HTTPServiceUnavailable(text="بررسی عضویت فعلاً در دسترس نیست.") from exc
+        status = str(member.status)
+        allowed = status in {"member", "administrator", "creator", "owner"} or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+        self._member_cache[user["id"]] = (time.monotonic() + 60, allowed)
+        if not allowed:
+            raise web.HTTPForbidden(text=json.dumps({
+                "error": "channel_required",
+                "message": "برای ورود به مینی‌اپ، اول در کانال عضو شو و دوباره بررسی کن.",
+                "join_url": config.REQUIRED_CHANNEL_URL or (
+                    f"https://t.me/{config.REQUIRED_CHANNEL.lstrip('@')}"
+                    if config.REQUIRED_CHANNEL.startswith("@") else ""
+                ),
+            }, ensure_ascii=False), content_type="application/json")
+        return user
+
+    async def api_me(self, request):
+        user = await self._authorized(request)
+        return web.json_response({"user": user, "modes": MODES})
+
+    async def api_modes(self, request):
+        await self._authorized(request)
+        return web.json_response({"modes": MODES})
+
+    async def _body(self, request) -> dict:
+        try:
+            value = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="JSON نامعتبر است.") from exc
+        if not isinstance(value, dict):
+            raise web.HTTPBadRequest(text="درخواست نامعتبر است.")
+        return value
+
+    async def api_create_room(self, request):
+        user = await self._authorized(request)
+        body = await self._body(request)
+        mode = str(body.get("mode", ""))
+        if mode not in MODES:
+            raise web.HTTPBadRequest(text="مود بازی معتبر نیست.")
+        max_players = body.get("max_players", 6)
+        if type(max_players) is not int or not 2 <= max_players <= 6:
+            raise web.HTTPBadRequest(text="ظرفیت اتاق باید بین ۲ تا ۶ نفر باشد.")
+        if mode == "spy" and max_players < 3:
+            raise web.HTTPBadRequest(text="اتاق جاسوس دست‌کم به ۳ نفر ظرفیت نیاز دارد.")
+        now = int(time.time())
+        async with aiosqlite.connect(self.db_path) as conn:
+            for _ in range(5):
+                room_id = secrets.token_hex(8).upper()
+                try:
+                    await conn.execute(
+                        "INSERT INTO mini_rooms(room_id, owner_id, mode, status, state_json, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 'lobby', '{}', ?, ?)", (room_id, user["id"], mode, now, now),
+                    )
+                    break
+                except aiosqlite.IntegrityError:
+                    room_id = ""
+            if not room_id:
+                raise web.HTTPServiceUnavailable(text="ساخت کد اتاق ناموفق بود.")
+            await conn.execute(
+                "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                (room_id, user["id"], user["first_name"], user["username"], now),
+            )
+            await conn.execute("UPDATE mini_rooms SET state_json=? WHERE room_id=?",
+                               (json.dumps({"max_players": max_players}, ensure_ascii=False), room_id))
+            await conn.commit()
+        return web.json_response(await self._room_view(room_id, user), status=201)
+
+    async def api_join_room(self, request):
+        user = await self._authorized(request)
+        room_id = self._room_id(request)
+        return web.json_response(await self.join_room(user, room_id))
+
+    async def join_room(self, user: dict, room_id: str) -> dict:
+        room_id = room_id.upper()
+        if len(room_id) != 16 or any(char not in "0123456789ABCDEF" for char in room_id):
+            raise web.HTTPBadRequest(text="کد اتاق معتبر نیست.")
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            room = await (await conn.execute("SELECT mode,status,state_json FROM mini_rooms WHERE room_id=?",
+                                             (room_id,))).fetchone()
+            if not room:
+                await conn.rollback()
+                raise web.HTTPNotFound(text="اتاق پیدا نشد یا منقضی شده است.")
+            existing = await (await conn.execute("SELECT 1 FROM mini_room_players WHERE room_id=? AND user_id=?",
+                                                 (room_id, user["id"]))).fetchone()
+            state = json.loads(room[2] or "{}")
+            count = await (await conn.execute("SELECT COUNT(*) FROM mini_room_players WHERE room_id=?",
+                                              (room_id,))).fetchone()
+            if not existing:
+                if room[1] != "lobby":
+                    await conn.rollback()
+                    raise web.HTTPConflict(text="بازی شروع شده و ورود بسته است.")
+                if count[0] >= int(state.get("max_players", 6)):
+                    await conn.rollback()
+                    raise web.HTTPConflict(text="ظرفیت اتاق تکمیل است.")
+                await conn.execute(
+                    "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                    (room_id, user["id"], user["first_name"], user["username"], int(time.time())),
+                )
+            await conn.execute("UPDATE mini_rooms SET updated_at=? WHERE room_id=?", (int(time.time()), room_id))
+            await conn.commit()
+        return await self._room_view(room_id, user)
+
+    async def api_room(self, request):
+        user = await self._authorized(request)
+        room_id = self._room_id(request)
+        async with aiosqlite.connect(self.db_path) as conn:
+            member = await (await conn.execute("SELECT 1 FROM mini_room_players WHERE room_id=? AND user_id=?",
+                                               (room_id, user["id"]))).fetchone()
+        if not member:
+            raise web.HTTPForbidden(text="ابتدا با پیوند اتاق وارد شو.")
+        return web.json_response(await self._room_view(room_id, user))
+
+    async def api_start_room(self, request):
+        user = await self._authorized(request)
+        room_id = self._room_id(request)
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            room = await (await conn.execute("SELECT owner_id,mode,status,state_json FROM mini_rooms WHERE room_id=?",
+                                             (room_id,))).fetchone()
+            if not room:
+                await conn.rollback()
+                raise web.HTTPNotFound(text="اتاق پیدا نشد.")
+            if room[0] != user["id"]:
+                await conn.rollback()
+                raise web.HTTPForbidden(text="فقط سازنده‌ی اتاق می‌تواند بازی را شروع کند.")
+            if room[2] != "lobby":
+                await conn.rollback()
+                raise web.HTTPConflict(text="بازی قبلاً شروع شده است.")
+            players = await self._players(conn, room_id)
+            minimum = 3 if room[1] == "spy" else 2
+            if len(players) < minimum:
+                await conn.rollback()
+                raise web.HTTPConflict(text=f"برای شروع دست‌کم {minimum} بازیکن لازم است.")
+            state = self._new_game(room[1], players)
+            await conn.execute("UPDATE mini_rooms SET status='playing',state_json=?,updated_at=? WHERE room_id=?",
+                               (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+            await conn.commit()
+        return web.json_response(await self._room_view(room_id, user))
+
+    async def api_action(self, request):
+        user = await self._authorized(request)
+        room_id = self._room_id(request)
+        body = await self._body(request)
+        kind = str(body.get("kind", ""))
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            room = await (await conn.execute("SELECT mode,status,state_json FROM mini_rooms WHERE room_id=?",
+                                             (room_id,))).fetchone()
+            player = await (await conn.execute("SELECT first_name FROM mini_room_players WHERE room_id=? AND user_id=?",
+                                               (room_id, user["id"]))).fetchone()
+            if not room or not player:
+                await conn.rollback()
+                raise web.HTTPForbidden(text="این اتاق یا عضویت شما پیدا نشد.")
+            if room[1] != "playing":
+                await conn.rollback()
+                raise web.HTTPConflict(text="بازی در حال اجرا نیست.")
+            state = json.loads(room[2])
+            players = await self._players(conn, room_id)
+            try:
+                await self._apply_action(conn, room_id, room[0], state, players, user, kind, body)
+            except web.HTTPException:
+                await conn.rollback()
+                raise
+            status = "ended" if state.get("phase") == "ended" else "playing"
+            await conn.execute("UPDATE mini_rooms SET status=?,state_json=?,updated_at=? WHERE room_id=?",
+                               (status, json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+            await conn.commit()
+        return web.json_response(await self._room_view(room_id, user))
+
+    def _room_id(self, request) -> str:
+        room_id = request.match_info.get("room_id", "").upper()
+        if len(room_id) != 16 or any(char not in "0123456789ABCDEF" for char in room_id):
+            raise web.HTTPBadRequest(text="کد اتاق معتبر نیست.")
+        return room_id
+
+    async def _players(self, conn, room_id: str) -> list[dict]:
+        cursor = await conn.execute(
+            "SELECT user_id,first_name,username,score FROM mini_room_players WHERE room_id=? ORDER BY joined_at,user_id",
+            (room_id,),
+        )
+        return [{"id": row[0], "name": row[1], "username": row[2], "score": row[3]}
+                for row in await cursor.fetchall()]
+
+    def _new_game(self, mode: str, players: list[dict]) -> dict:
+        now = time.time()
+        if mode == "spy":
+            location, category = secrets.choice(LOCATIONS)
+            spy = secrets.choice(players)["id"]
+            return {"phase": "discussion", "location": location, "category": category,
+                    "spy_id": spy, "questions": [], "votes": {}, "started_at": now}
+        if mode == "reaction":
+            icons = ["◆", "●", "▲", "✦", "■", "⬟", "✚", "◈"]
+            choices = secrets.SystemRandom().sample(icons, 6)
+            target = secrets.choice(choices)
+            return {"phase": "reaction", "target": target, "choices": choices,
+                    "deadline": now + 15, "responded": [], "correct_order": [], "started_at": now}
+        if mode == "memory":
+            icons = ["◆", "●", "▲", "✦", "■", "⬟", "✚", "◈"]
+            choices = secrets.SystemRandom().sample(icons, 6)
+            sequence = secrets.SystemRandom().choices(choices, k=4)
+            return {"phase": "show", "choices": choices, "sequence": sequence,
+                    "show_until": now + 4, "submitted": {}, "started_at": now}
+        if mode == "stealth":
+            word, clue, _ = get_stealth_word(Difficulty.MEDIUM)
+            return {"phase": "guess", "answer": word, "prompt": clue,
+                    "deadline": now + 45, "attempts": {}, "started_at": now}
+        if mode in {"normal", "blitz"}:
+            word, scrambled, _ = get_word(Difficulty.MEDIUM)
+            return {"phase": "guess", "answer": word, "prompt": scrambled,
+                    "deadline": now + (12 if mode == "blitz" else 30), "attempts": {}, "started_at": now}
+        # Wordle rooms share a hidden target; every player maintains an independent board.
+        word, _, _ = get_word(Difficulty.EASY, length=5)
+        return {"phase": "guess", "answer": word, "guesses": {}, "max_guesses": 6,
+                "started_at": now}
+
+    async def _apply_action(self, conn, room_id: str, mode: str, state: dict,
+                            players: list[dict], user: dict, kind: str, body: dict):
+        uid = user["id"]
+        player_ids = {item["id"] for item in players}
+        if mode == "spy":
+            if state.get("phase") == "discussion" and kind == "question":
+                text = str(body.get("text", "")).strip()
+                if not text or len(text) > 160:
+                    raise web.HTTPBadRequest(text="سؤال باید بین ۱ تا ۱۶۰ نویسه باشد.")
+                questions = state.setdefault("questions", [])
+                if sum(1 for item in questions if item["user_id"] == uid) >= 2:
+                    raise web.HTTPConflict(text="برای این دور دو سؤال فرستاده‌ای.")
+                questions.append({"user_id": uid, "name": user["first_name"], "text": text,
+                                  "at": int(time.time())})
+                await conn.execute("INSERT INTO mini_room_events(room_id,user_id,kind,content,created_at) VALUES(?,?,?,?,?)",
+                                   (room_id, uid, "question", text, int(time.time())))
+                return
+            if state.get("phase") == "discussion" and kind == "guess_location":
+                if uid != state.get("spy_id"):
+                    raise web.HTTPForbidden(text="فقط جاسوس می‌تواند مکان را حدس بزند.")
+                guess = " ".join(str(body.get("text", "")).split())
+                if normalise_word(guess) == normalise_word(state["location"]):
+                    await self._finish_spy(conn, room_id, state, players, spy_won=True,
+                                           result="جاسوس مکان را پیدا کرد.")
+                else:
+                    await self._finish_spy(conn, room_id, state, players, spy_won=False,
+                                           result="حدس جاسوس اشتباه بود؛ شهروندها برنده شدند.")
+                return
+            if state.get("phase") == "discussion" and kind == "start_vote":
+                room = await (await conn.execute("SELECT owner_id FROM mini_rooms WHERE room_id=?", (room_id,))).fetchone()
+                if not room or room[0] != uid:
+                    raise web.HTTPForbidden(text="فقط سازنده‌ی اتاق می‌تواند رأی‌گیری را شروع کند.")
+                state["phase"] = "vote"
+                state["votes"] = {}
+                return
+            if state.get("phase") == "vote" and kind == "vote":
+                target = body.get("target_id")
+                if type(target) is not int or target not in player_ids or target == uid:
+                    raise web.HTTPBadRequest(text="رأی معتبر نیست.")
+                state.setdefault("votes", {})[str(uid)] = target
+                if len(state["votes"]) >= len(players):
+                    tally: dict[int, int] = {}
+                    for vote in state["votes"].values():
+                        tally[vote] = tally.get(vote, 0) + 1
+                    highest = max(tally.values(), default=0)
+                    accused = [target_id for target_id, count in tally.items() if count == highest]
+                    spy_won = len(accused) != 1 or accused[0] != state["spy_id"]
+                    await self._finish_spy(conn, room_id, state, players, spy_won=spy_won,
+                                           result="جاسوس از رأی‌ها جان سالم به‌در برد." if spy_won
+                                           else "شهروندها جاسوس را پیدا کردند.")
+                return
+            raise web.HTTPConflict(text="این حرکت در مرحله‌ی فعلی مجاز نیست.")
+
+        if mode in {"normal", "blitz", "stealth"} and kind == "guess":
+            if time.time() > state.get("deadline", 0):
+                raise web.HTTPConflict(text="زمان پاسخ تمام شده است.")
+            attempts = state.setdefault("attempts", {})
+            if int(attempts.get(str(uid), 0)) >= 5:
+                raise web.HTTPConflict(text="سهمیه‌ی حدس این دورت تمام شده است.")
+            attempts[str(uid)] = int(attempts.get(str(uid), 0)) + 1
+            guess = str(body.get("text", "")).strip()
+            if len(guess) > 80:
+                raise web.HTTPBadRequest(text="حدس خیلی طولانی است.")
+            if verify_guess(guess, state["answer"]):
+                points = 60 if mode == "blitz" else 40
+                await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
+                                   (points, room_id, uid))
+                state.update(phase="ended", winner_id=uid,
+                             result=f"{user['first_name']} زودتر جواب داد! +{points}")
+            return
+
+        if mode == "wordle" and kind == "guess":
+            guess = normalise_word(str(body.get("text", "")).strip())
+            if len(guess) != len(state["answer"]) or len(guess) > 12:
+                raise web.HTTPBadRequest(text="حدس باید هم‌اندازه‌ی واژه‌ی بازی باشد.")
+            guesses = state.setdefault("guesses", {}).setdefault(str(uid), [])
+            if len(guesses) >= state["max_guesses"] or any(item["word"] == guess for item in guesses):
+                raise web.HTTPConflict(text="این حدس تکراری است یا فرصت‌هایت تمام شده.")
+            result = evaluate(state["answer"], guess)
+            guesses.append({"word": guess, "tiles": result})
+            if all(tile == "correct" for tile in result):
+                points = max(10, 70 - len(guesses) * 10)
+                await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
+                                   (points, room_id, uid))
+                state["winner_id"] = uid
+                state["result"] = f"{user['first_name']} واژه را پیدا کرد! +{points}"
+                state["phase"] = "ended"
+            elif all(len(state["guesses"].get(str(player_id), [])) >= state["max_guesses"]
+                     for player_id in player_ids):
+                state["phase"] = "ended"
+                state["result"] = "فرصت حدس همه تمام شد."
+            return
+
+        if mode == "reaction" and kind == "reaction_pick":
+            if time.time() >= state.get("deadline", 0):
+                raise web.HTTPConflict(text="زمان واکنش تمام شده است.")
+            responded = state.setdefault("responded", [])
+            if uid in responded or state["phase"] != "reaction":
+                raise web.HTTPConflict(text="پاسخت قبلاً ثبت شده است.")
+            index = body.get("index")
+            choices = state["choices"]
+            if type(index) is not int or not 0 <= index < len(choices):
+                raise web.HTTPBadRequest(text="دکمه معتبر نیست.")
+            responded.append(uid)
+            if choices[index] == state["target"]:
+                order = state.setdefault("correct_order", [])
+                order.append(uid)
+                points = max(5, 50 - (len(order) - 1) * 10)
+                await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
+                                   (points, room_id, uid))
+            if len(responded) == len(players) or time.time() >= state["deadline"]:
+                state["phase"] = "ended"
+                state["result"] = "واکنش این راند تمام شد."
+            return
+
+        if mode == "memory" and kind == "memory_submit":
+            if state["phase"] == "show" and time.time() < state["show_until"]:
+                raise web.HTTPConflict(text="چند لحظه دیگر الگو پنهان می‌شود.")
+            state["phase"] = "memory_input"
+            sequence = body.get("sequence")
+            if not isinstance(sequence, list) or len(sequence) != len(state["sequence"]):
+                raise web.HTTPBadRequest(text="الگو کامل نیست.")
+            if uid in state.setdefault("submitted", {}):
+                raise web.HTTPConflict(text="پاسخت قبلاً ثبت شده است.")
+            correct = sequence == state["sequence"]
+            state["submitted"][str(uid)] = correct
+            if correct:
+                await conn.execute("UPDATE mini_room_players SET score=score+50 WHERE room_id=? AND user_id=?",
+                                   (room_id, uid))
+            if len(state["submitted"]) == len(players):
+                state["phase"] = "ended"
+                state["result"] = "همه پاسخ دادند."
+            return
+        raise web.HTTPConflict(text="این حرکت در این مود پشتیبانی نمی‌شود.")
+
+    async def _finish_spy(self, conn, room_id: str, state: dict, players: list[dict], *, spy_won: bool, result: str):
+        state["phase"] = "ended"
+        state["result"] = result
+        state["spy_revealed"] = state.get("spy_id")
+        state["location_revealed"] = state.get("location")
+        for player in players:
+            won = (player["id"] == state.get("spy_id")) if spy_won else (player["id"] != state.get("spy_id"))
+            if won:
+                await conn.execute("UPDATE mini_room_players SET score=score+50 WHERE room_id=? AND user_id=?",
+                                   (room_id, player["id"]))
+
+    async def _room_view(self, room_id: str, user: dict) -> dict:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            room = await (await conn.execute("SELECT * FROM mini_rooms WHERE room_id=?", (room_id,))).fetchone()
+            if not room:
+                raise web.HTTPNotFound(text="اتاق پیدا نشد.")
+            room_status = room["status"]
+            if room["status"] == "playing":
+                state = json.loads(room["state_json"] or "{}")
+                if state.get("phase") == "show" and time.time() >= state.get("show_until", 0):
+                    state["phase"] = "memory_input"
+                    await conn.execute("UPDATE mini_rooms SET state_json=?,updated_at=? WHERE room_id=?",
+                                       (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+                    await conn.commit()
+                elif state.get("deadline") and time.time() >= state["deadline"]:
+                    state["phase"] = "ended"
+                    state["result"] = "زمان این دور تمام شد."
+                    await conn.execute("UPDATE mini_rooms SET status='ended',state_json=?,updated_at=? WHERE room_id=?",
+                                       (json.dumps(state, ensure_ascii=False), int(time.time()), room_id))
+                    await conn.commit()
+                    room_status = "ended"
+            else:
+                state = json.loads(room["state_json"] or "{}")
+            players = await self._players(conn, room_id)
+            events = await (await conn.execute(
+                "SELECT user_id,kind,content,created_at FROM mini_room_events WHERE room_id=? ORDER BY event_id DESC LIMIT 50",
+                (room_id,),
+            )).fetchall()
+        mode = room["mode"]
+        private: dict = {}
+        public = {key: value for key, value in state.items()
+                  if key not in {"answer", "spy_id", "location", "category", "guesses", "submitted", "votes"}}
+        if mode == "spy" and room["status"] != "lobby":
+            private["role"] = "spy" if state.get("spy_id") == user["id"] else "civilian"
+            if state.get("spy_id") != user["id"]:
+                private["location"] = state.get("location")
+                private["category"] = state.get("category")
+            if state.get("phase") == "ended":
+                public["spy_revealed"] = state.get("spy_revealed")
+                public["location_revealed"] = state.get("location_revealed")
+            public["votes_count"] = len(state.get("votes", {}))
+            public["questions"] = state.get("questions", [])[-20:]
+        if mode == "wordle":
+            private["guesses"] = state.get("guesses", {}).get(str(user["id"]), [])
+            public["max_guesses"] = state.get("max_guesses", 6)
+        if mode == "memory":
+            private["submitted"] = state.get("submitted", {}).get(str(user["id"]))
+            if state.get("phase") == "show":
+                public["sequence"] = state.get("sequence", [])
+            public["submitted_count"] = len(state.get("submitted", {}))
+        if mode == "reaction":
+            private["responded"] = user["id"] in state.get("responded", [])
+            public["responded_count"] = len(state.get("responded", []))
+        public["my_vote"] = state.get("votes", {}).get(str(user["id"]))
+        public["my_attempts"] = state.get("attempts", {}).get(str(user["id"]), 0)
+        names = {player["id"]: player["name"] for player in players}
+        public["events"] = [{"name": names.get(event[0], "بازیکن"), "kind": event[1],
+                             "text": event[2], "created_at": event[3]} for event in reversed(events)]
+        return {"room_id": room_id, "user_id": user["id"], "mode": mode, "mode_info": MODES[mode],
+                "status": room_status, "owner_id": room["owner_id"],
+                "players": players, "state": public, "private": private,
+                "is_owner": room["owner_id"] == user["id"],
+                "min_players": 3 if mode == "spy" else 2,
+                "invite_url": f"https://t.me/{self.bot_username}?start=room_{room_id}"}

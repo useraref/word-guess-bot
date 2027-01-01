@@ -69,6 +69,11 @@ ADMIN_IDS: list[int] = [
 REQUIRED_CHANNEL = os.environ.get("REQUIRED_CHANNEL", "").strip()
 REQUIRED_CHANNEL_URL = os.environ.get("REQUIRED_CHANNEL_URL", "").strip()
 
+# Telegram Mini App served behind an HTTPS reverse proxy.
+MINI_APP_URL = os.environ.get("MINI_APP_URL", "https://game.byaref.icu/").strip()
+MINIAPP_BIND = os.environ.get("MINIAPP_BIND", "127.0.0.1").strip()
+MINIAPP_PORT = int(os.environ.get("MINIAPP_PORT", "8081"))
+
 
 def required_channel_id() -> str | int:
     """Return a Telegram chat reference from a username, URL, or numeric ID."""

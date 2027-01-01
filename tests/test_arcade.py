@@ -102,6 +102,7 @@ class KeyboardTests(unittest.TestCase):
     def test_menu_and_callback_sizes(self):
         for keyboard in (_mode_keyboard(), _private_main_menu()):
             data = [button.callback_data for row in keyboard.inline_keyboard for button in row]
+            data = [item for item in data if item is not None]
             self.assertIn("arc:open:reaction", data)
             self.assertIn("arc:open:memory", data)
             self.assertTrue(all(len(item.encode()) <= 64 for item in data))
