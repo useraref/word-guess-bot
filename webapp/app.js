@@ -6,14 +6,25 @@
   const connection = document.getElementById("connection-label");
   const connectionBox = document.querySelector(".connection");
   const toastBox = document.getElementById("toast");
-  const state = { user: null, modes: {}, room: null, view: "games", timer: null, draft: [] };
-  const glyphs = { normal: "//", blitz: ">>", stealth: "??", wordle: "▦", memory: "::", reaction: "!!", spy: "///" };
-  const accents = { normal: "#55f7ff", blitz: "#ffc45a", stealth: "#a994ff", wordle: "#c8ff63", memory: "#7cf0a4", reaction: "#ff9b5a", spy: "#ff51d5" };
+  const state = { user: null, modes: {}, room: null, view: "games", timer: null, draft: [], mineFlagMode: false };
+  const glyphs = { normal: "01", blitz: "02", stealth: "03", wordle: "04", memory: "05", reaction: "06", spy: "07", minesweeper: "08" };
+  const accents = { normal: "#55f7ff", blitz: "#ffc45a", stealth: "#a994ff", wordle: "#c8ff63", memory: "#7cf0a4", reaction: "#ff9b5a", spy: "#ff51d5", minesweeper: "#e59a64" };
 
   tg?.ready();
   tg?.expand();
-  if (tg?.setHeaderColor) tg.setHeaderColor("#0a0818");
-  if (tg?.setBackgroundColor) tg.setBackgroundColor("#0a0818");
+  if (tg?.requestFullscreen) {
+    try { tg.requestFullscreen()?.catch?.(() => {}); } catch { /* Full-screen can be unavailable in older Telegram clients. */ }
+  }
+  function syncTelegramTheme() {
+    const light = tg?.colorScheme === "light";
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+    const header = light ? "#f4f2fb" : "#090b19";
+    tg?.setHeaderColor?.(header);
+    tg?.setBackgroundColor?.(header);
+    tg?.setBottomBarColor?.(header);
+  }
+  syncTelegramTheme();
+  tg?.onEvent?.("themeChanged", syncTelegramTheme);
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -92,6 +103,7 @@
   function renderHome() {
     stopPolling();
     state.room = null;
+    state.mineFlagMode = false;
     state.view = "games";
     clearScreen();
     const hero = el("section", "hero");
@@ -111,7 +123,7 @@
       card.style.setProperty("--accent", accents[key] || "#55f7ff");
       card.append(el("div", "mode-code", glyphs[key] || "##"), el("h3", "", info.name), el("p", "", info.sub),
         el("span", "mode-players", info.players));
-      if (key === "spy") card.append(el("span", "spy-seal", "?"));
+      if (key === "spy") card.append(el("span", "spy-seal", "S"));
       card.addEventListener("click", () => openMode(key));
       grid.append(card);
     });
@@ -131,7 +143,8 @@
     const select = document.createElement("select");
     select.className = "field";
     select.dataset.focusKey = "max-players";
-    for (let count = key === "spy" ? 3 : 2; count <= 6; count++) {
+    const minPlayers = key === "spy" ? 3 : key === "minesweeper" ? 1 : 2;
+    for (let count = minPlayers; count <= 6; count++) {
       const option = document.createElement("option");
       option.value = String(count);
       option.textContent = `${count} بازیکن`;
@@ -139,8 +152,10 @@
       select.append(option);
     }
     panel.append(label, select, el("p", "muted", key === "spy"
-      ? "جاسوس به‌صورت مخفی انتخاب می‌شود؛ شهروندها مکان را می‌دانند و باید جاسوس را پیدا کنند."
-      : "اتاق خصوصی با کد کوتاه ساخته می‌شود. بازیکنان با پیوند اختصاصی وارد می‌شوند."));
+      ? "دو دقیقه گفت‌وگو، پرسش و پاسخ، سپس رأی‌گیری. اگر سازنده نباشد رأی‌گیری خودکار شروع می‌شود."
+      : key === "minesweeper"
+        ? "صفحه‌ی ۸×۸ با ۱۰ مین. اولین خانه امن است؛ می‌توانی تکی یا در رقابت با گروه بازی کنی."
+        : "اتاق خصوصی با کد امن ساخته می‌شود. بازیکنان با پیوند اختصاصی وارد می‌شوند."));
     const actions = el("div", "button-row");
     actions.append(button("ساخت اتاق", "primary", async () => {
       try {
@@ -275,6 +290,21 @@
         const spy = room.players.find(player => player.id === stateData.spy_revealed);
         section.append(el("p", "muted", `جاسوس: ${spy?.name || "—"}  ·  مکان: ${stateData.location_revealed || "—"}`));
       }
+      const standings = [...room.players].sort((a, b) => b.score - a.score);
+      const ranking = el("div", "finish-rankings");
+      standings.forEach((player, index) => {
+        const row = el("div", "finish-rank-row");
+        row.append(el("span", "", `${String(index + 1).padStart(2, "0")} · ${player.name}`),
+          el("strong", "", `${player.score} امتیاز`));
+        ranking.append(row);
+      });
+      section.append(ranking);
+      if (["normal", "blitz", "stealth"].includes(room.mode) && stateData.results?.length) {
+        const rounds = el("div", "round-history");
+        stateData.results.forEach(item => rounds.append(el("p", "muted",
+          `دور ${item.round}: ${item.winner_name || "بدون برنده"} · ${item.word || "—"}`)));
+        section.append(rounds);
+      }
       section.append(button("شروع دوباره‌ی همین مود", "primary", () => {
         state.room = null; clearRoomUrl(); openMode(room.mode);
       }));
@@ -282,6 +312,7 @@
       return section;
     }
     if (room.mode === "spy") return renderSpy(room, section);
+    if (room.mode === "minesweeper") return renderMinesweeper(room, section);
     if (room.mode === "reaction") return renderReaction(room, section);
     if (room.mode === "memory") return renderMemory(room, section);
     if (room.mode === "wordle") return renderWordle(room, section);
@@ -289,13 +320,14 @@
   }
   function renderWordRace(room, section) {
     const prompt = room.state.prompt || "";
-    section.append(el("div", "micro-label", room.mode === "blitz" ? "TIME ATTACK // 12 SEC" : room.mode === "stealth" ? "COVER STORY // GUESS" : "WORD RACE // FIRST HIT"));
+    section.append(el("div", "micro-label", `${room.mode === "blitz" ? "TIME ATTACK" : room.mode === "stealth" ? "COVER STORY" : "WORD RACE"} // دور ${room.state.round || 1} از ${room.state.total_rounds || 10}`));
     section.append(el("h3", "", room.mode === "stealth" ? "از روی توضیح حدس بزن" : "واژه را سریع پیدا کن"));
+    if (room.state.last_result) section.append(el("p", "round-note", room.state.last_result));
     section.append(el("div", "sequence-strip", prompt));
-    section.append(el("p", "muted", `حدس‌های باقی‌مانده‌ی تو: ${Math.max(0, 5 - Number(room.state.my_attempts || 0))}`));
+    section.append(el("p", "muted", `حدس‌های باقی‌مانده‌ی تو: ${Math.max(0, 5 - Number(room.private.my_attempts || 0))}`));
     const input = el("input", "field"); input.dataset.focusKey = "guess"; input.placeholder = "پاسخت را بنویس"; input.maxLength = 80; input.autocomplete = "off";
     input.addEventListener("keydown", event => { if (event.key === "Enter") submit(); });
-    const submit = () => { const text = input.value.trim(); if (text) action(room, { kind: "guess", text }); };
+    const submit = () => { const text = input.value.trim(); if (text) action(room, { kind: "guess", text, round: room.state.round }); };
     section.append(input, button("ثبت حدس", "primary", submit));
     if (room.mode === "stealth") section.append(el("p", "muted", "حروف پاسخ نمایش داده نمی‌شوند؛ فقط توضیح را ببین."));
     return section;
@@ -361,6 +393,62 @@
       }, room.private.submitted !== null && room.private.submitted !== undefined));
       section.append(controls);
     }
+    return section;
+  }
+  function renderMinesweeper(room, section) {
+    const board = room.private?.board || { size: 8, mine_count: 10, revealed: {}, flags: [], status: "playing" };
+    const revealed = board.revealed || {};
+    const flags = new Set(board.flags || []);
+    const mines = new Set(board.mines || []);
+    const locked = board.status !== "playing" || room.status === "ended";
+    const statusText = { playing: "در حال پاک‌سازی", won: "پاک‌سازی موفق", lost: "مین فعال شد", timeout: "زمان تمام شد" };
+    section.append(el("div", "micro-label", "FIELD OPERATIONS // 08 × 08"),
+      el("h3", "", "شبکه را با دقت باز کن"),
+      el("p", "muted", "عدد هر خانه، تعداد مین‌های اطراف را می‌گوید. نگه‌داشتن انگشت روی خانه هم آن را علامت می‌زند."));
+    const scoreRow = el("div", "mine-status-row");
+    scoreRow.append(el("strong", "", statusText[board.status] || "آماده"),
+      el("span", "", `علامت‌ها ${flags.size}/${board.mine_count}`),
+      el("span", "", `${board.score || 0} امتیاز`));
+    section.append(scoreRow);
+    const controls = el("div", "button-row mine-controls");
+    controls.append(button(state.mineFlagMode ? "حالت علامت روشن" : "علامت‌گذاری مین", state.mineFlagMode ? "pink" : "ghost", () => {
+      state.mineFlagMode = !state.mineFlagMode;
+      renderRoom(room, true);
+    }, locked));
+    controls.append(button("راهنمای کوتاه", "ghost", () => toast("از عددهای اطراف برای پیدا کردن خانه‌های امن استفاده کن.")));
+    section.append(controls);
+    const grid = el("div", "mine-grid");
+    for (let cell = 0; cell < 64; cell++) {
+      const isRevealed = Object.prototype.hasOwnProperty.call(revealed, String(cell));
+      const isMine = mines.has(cell);
+      const isFlagged = flags.has(cell);
+      const cellClass = `mine-cell${isRevealed ? " revealed" : ""}${isFlagged ? " flagged" : ""}${isMine ? " mine" : ""}`;
+      const label = isRevealed ? (isMine ? "مین" : `عدد ${revealed[cell]}`) : isFlagged ? "علامت مین" : `خانه ${cell + 1} بسته`;
+      let longPressed = false;
+      let longPressTimer = null;
+      const tile = button(isMine ? "×" : isFlagged ? "⚑" : isRevealed && revealed[cell] ? String(revealed[cell]) : "",
+        `${cellClass} ${isRevealed && !isMine && revealed[cell] ? `number-${revealed[cell]}` : ""}`,
+        () => {
+          if (longPressed) { longPressed = false; return; }
+          action(room, { kind: state.mineFlagMode ? "mine_flag" : "mine_reveal", cell });
+        }, locked || (isRevealed && !isMine));
+      tile.setAttribute("aria-label", label);
+      tile.addEventListener("pointerdown", () => {
+        if (!locked && !isRevealed) longPressTimer = setTimeout(() => {
+          longPressed = true;
+          action(room, { kind: "mine_flag", cell });
+        }, 520);
+      });
+      ["pointerup", "pointercancel", "pointerleave"].forEach(type => tile.addEventListener(type, () => clearTimeout(longPressTimer)));
+      tile.addEventListener("contextmenu", event => {
+        event.preventDefault();
+        if (!longPressed && !locked && !isRevealed) action(room, { kind: "mine_flag", cell });
+      });
+      grid.append(tile);
+    }
+    section.append(grid);
+    if (board.status === "lost") section.append(el("div", "result-banner danger-banner", "مین پیدا شد. صفحه‌ی خودت تمام شد؛ نتیجه‌ی گروه را در پایان می‌بینی."));
+    else if (board.status === "won") section.append(el("div", "result-banner", "شبکه را کامل پاک‌سازی کردی. امتیاز پاک‌سازی ثبت شد."));
     return section;
   }
   function renderSpy(room, section) {

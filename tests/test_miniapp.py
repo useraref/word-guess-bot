@@ -54,7 +54,66 @@ class MiniAppRoomTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_mode_catalog_contains_spy_and_all_existing_modes(self):
-        self.assertEqual(set(MODES), {"normal", "blitz", "stealth", "wordle", "memory", "reaction", "spy"})
+        self.assertEqual(set(MODES), {"normal", "blitz", "stealth", "wordle", "memory", "reaction", "spy", "minesweeper"})
+
+    async def test_normal_mode_has_ten_rounds_and_advances_after_a_winner(self):
+        state = self.service._new_game("normal", [{"id": 101}])
+        self.assertEqual((state["round"], state["total_rounds"]), (1, 10))
+        self.service._advance_word_round("normal", state,
+                                         winner={"id": 101, "first_name": "آرمان"})
+        self.assertEqual(state["round"], 2)
+        self.assertEqual(state["results"][0]["winner_id"], 101)
+        self.assertEqual(state["last_result"], "دور 1: آرمان درست گفت.")
+
+    async def test_normal_mode_timeout_moves_to_next_question(self):
+        import aiosqlite
+
+        room_id = "F1B2C3D4E5F60718"
+        state = self.service._new_game("normal", [{"id": 101}])
+        state.update(deadline=time.time() - 1, max_players=2)
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
+                               (room_id, 101, "normal", "playing", json.dumps(state), 1, 1))
+            await conn.execute(
+                "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                (room_id, 101, "آرمان", "", 1),
+            )
+            await conn.commit()
+        view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
+        self.assertEqual(view["state"]["round"], 2)
+        self.assertIn("زمان تمام شد", view["state"]["last_result"])
+        self.assertEqual(view["status"], "playing")
+
+    async def test_minesweeper_first_click_is_safe_and_board_is_private(self):
+        import aiosqlite
+
+        room_id = "E1B2C3D4E5F60718"
+        players = [{"id": 101, "name": "آرمان"}, {"id": 202, "name": "سارا"}]
+        state = self.service._new_game("minesweeper", players)
+        state["boards"]["101"]["mines"] = list(range(10))
+        state["boards"]["202"]["mines"] = list(range(20, 30))
+        async with aiosqlite.connect(self.service.db_path) as conn:
+            await conn.execute("INSERT INTO mini_rooms VALUES(?,?,?,?,?,?,?)",
+                               (room_id, 101, "minesweeper", "playing", json.dumps(state), 1, 1))
+            await conn.executemany(
+                "INSERT INTO mini_room_players(room_id,user_id,first_name,username,joined_at) VALUES(?,?,?,?,?)",
+                [(room_id, 101, "آرمان", "", 1), (room_id, 202, "سارا", "", 2)],
+            )
+            await self.service._apply_action(conn, room_id, "minesweeper", state, players,
+                                             {"id": 101, "first_name": "آرمان"}, "mine_reveal", {"cell": 0})
+            await conn.execute("UPDATE mini_rooms SET state_json=? WHERE room_id=?",
+                               (json.dumps(state), room_id))
+            await conn.commit()
+        board = state["boards"]["101"]
+        self.assertNotIn(0, board["mines"])
+        self.assertIn(0, board["revealed"])
+        view = await self.service._room_view(room_id, {"id": 101, "first_name": "آرمان"})
+        other_view = await self.service._room_view(room_id, {"id": 202, "first_name": "سارا"})
+        self.assertNotIn("boards", view["state"])
+        self.assertNotIn("mines", view["private"]["board"])
+        self.assertNotIn("mines", other_view["private"]["board"])
+        self.assertEqual(view["private"]["board"]["revealed"].get("0"),
+                         self.service._mine_neighbors(0, board["mines"]))
 
     async def test_room_view_redacts_spy_secret_from_other_players(self):
         import aiosqlite

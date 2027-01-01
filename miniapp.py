@@ -28,7 +28,8 @@ MODES = {
     "wordle": {"name": "وردل", "sub": "رنگ حروف را کشف کن", "players": "۲ تا ۶"},
     "memory": {"name": "حافظه", "sub": "الگوی نمادها را به خاطر بسپار", "players": "۲ تا ۶"},
     "reaction": {"name": "واکنش سریع", "sub": "هم‌زمان بزن؛ سریع‌تر امتیاز بگیر", "players": "۲ تا ۶"},
-    "spy": {"name": "جاسوس", "sub": "جاسوس را پیدا کنید یا مکان را حدس بزنید", "players": "۳ تا ۶"},
+    "spy": {"name": "جاسوس", "sub": "سؤال بپرس؛ هویت پنهان را پیدا کن", "players": "۳ تا ۶"},
+    "minesweeper": {"name": "مین‌روب", "sub": "شبکه را پاک‌سازی کن؛ هر خانه می‌تواند آخرین باشد", "players": "تکی یا گروهی"},
 }
 LOCATIONS = [
     ("سینما", "تفریح"), ("فرودگاه", "سفر"), ("بیمارستان", "مکان عمومی"),
@@ -270,8 +271,9 @@ class MiniAppService:
         if mode not in MODES:
             raise web.HTTPBadRequest(text="مود بازی معتبر نیست.")
         max_players = body.get("max_players", 6)
-        if type(max_players) is not int or not 2 <= max_players <= 6:
-            raise web.HTTPBadRequest(text="ظرفیت اتاق باید بین ۲ تا ۶ نفر باشد.")
+        minimum = 1 if mode == "minesweeper" else 2
+        if type(max_players) is not int or not minimum <= max_players <= 6:
+            raise web.HTTPBadRequest(text=f"ظرفیت اتاق باید بین {minimum} تا ۶ نفر باشد.")
         if mode == "spy" and max_players < 3:
             raise web.HTTPBadRequest(text="اتاق جاسوس دست‌کم به ۳ نفر ظرفیت نیاز دارد.")
         now = int(time.time())
@@ -360,7 +362,7 @@ class MiniAppService:
                 await conn.rollback()
                 raise web.HTTPConflict(text="بازی قبلاً شروع شده است.")
             players = await self._players(conn, room_id)
-            minimum = 3 if room[1] == "spy" else 2
+            minimum = 3 if room[1] == "spy" else 1 if room[1] == "minesweeper" else 2
             if len(players) < minimum:
                 await conn.rollback()
                 raise web.HTTPConflict(text=f"برای شروع دست‌کم {minimum} بازیکن لازم است.")
@@ -418,6 +420,14 @@ class MiniAppService:
 
     def _new_game(self, mode: str, players: list[dict]) -> dict:
         now = time.time()
+        if mode == "minesweeper":
+            boards = {}
+            for player in players:
+                mines = secrets.SystemRandom().sample(range(64), 10)
+                boards[str(player["id"])] = {"mines": mines, "revealed": [], "flags": [],
+                                               "status": "playing", "score": 0}
+            return {"phase": "minesweeper", "size": 8, "mine_count": 10,
+                    "deadline": now + 480, "boards": boards, "started_at": now}
         if mode == "spy":
             location, category = secrets.choice(LOCATIONS)
             spy = secrets.choice(players)["id"]
@@ -437,23 +447,107 @@ class MiniAppService:
             return {"phase": "show", "choices": choices, "sequence": sequence,
                     "show_until": now + 4, "deadline": now + 50,
                     "submitted": {}, "started_at": now}
-        if mode == "stealth":
-            word, clue, _ = get_stealth_word(Difficulty.MEDIUM)
-            return {"phase": "guess", "answer": word, "prompt": clue,
-                    "deadline": now + 45, "attempts": {}, "started_at": now}
-        if mode in {"normal", "blitz"}:
-            word, scrambled, _ = get_word(Difficulty.MEDIUM)
-            return {"phase": "guess", "answer": word, "prompt": scrambled,
-                    "deadline": now + (12 if mode == "blitz" else 30), "attempts": {}, "started_at": now}
+        if mode in {"normal", "blitz", "stealth"}:
+            return self._word_round_state(mode, 1, 10, [])
         # Wordle rooms share a hidden target; every player maintains an independent board.
         word, _, _ = get_word(Difficulty.EASY, length=5)
         return {"phase": "guess", "answer": word, "guesses": {}, "max_guesses": 6,
                 "started_at": now}
 
+    def _word_round_state(self, mode: str, round_no: int, total_rounds: int,
+                          results: list[dict]) -> dict:
+        used = {item["word"] for item in results if item.get("word")}
+        if mode == "stealth":
+            word, prompt, _ = get_stealth_word(Difficulty.MEDIUM, exclude=used)
+            duration = 45
+        else:
+            word, prompt, _ = get_word(Difficulty.MEDIUM, exclude=used)
+            duration = 12 if mode == "blitz" else 30
+        return {"phase": "guess", "answer": word, "prompt": prompt, "deadline": time.time() + duration,
+                "attempts": {}, "round": round_no, "total_rounds": total_rounds,
+                "results": results, "started_at": time.time()}
+
+    def _advance_word_round(self, mode: str, state: dict, *, winner: dict | None = None,
+                            timed_out: bool = False) -> None:
+        answer = state.get("answer", "")
+        round_no = int(state.get("round", 1))
+        total = int(state.get("total_rounds", 10))
+        results = list(state.get("results", []))
+        results.append({"round": round_no, "word": answer,
+                        "winner_id": winner.get("id") if winner else None,
+                        "winner_name": winner.get("first_name") if winner else None,
+                        "timed_out": timed_out})
+        if round_no >= total:
+            state.update(phase="ended", round=round_no, total_rounds=total, results=results,
+                         result=f"هر {total} دور تمام شد.", answer=answer, attempts={})
+            return
+        next_state = self._word_round_state(mode, round_no + 1, total, results)
+        next_state["last_result"] = (f"دور {round_no}: {winner['first_name']} درست گفت."
+                                     if winner else f"دور {round_no}: زمان تمام شد؛ پاسخ «{answer}» بود.")
+        next_state["max_players"] = state.get("max_players", 6)
+        state.clear()
+        state.update(next_state)
+
     async def _apply_action(self, conn, room_id: str, mode: str, state: dict,
                             players: list[dict], user: dict, kind: str, body: dict):
         uid = user["id"]
         player_ids = {item["id"] for item in players}
+        if mode == "minesweeper" and kind in {"mine_reveal", "mine_flag"}:
+            cell = body.get("cell")
+            if type(cell) is not int or not 0 <= cell < 64:
+                raise web.HTTPBadRequest(text="خانه‌ی انتخاب‌شده معتبر نیست.")
+            board = state.get("boards", {}).get(str(uid))
+            if not board or board.get("status") != "playing":
+                raise web.HTTPConflict(text="صفحه‌ی مین‌روب تو قبلاً تمام شده است.")
+            revealed, flags = board["revealed"], board["flags"]
+            if kind == "mine_flag":
+                if cell in revealed:
+                    raise web.HTTPConflict(text="خانه‌ی بازشده را نمی‌توان علامت زد.")
+                if cell in flags:
+                    flags.remove(cell)
+                elif len(flags) < state["mine_count"]:
+                    flags.append(cell)
+                else:
+                    raise web.HTTPConflict(text="بیشتر از تعداد مین‌ها نمی‌توان علامت گذاشت.")
+                return
+            if cell in revealed or cell in flags:
+                raise web.HTTPConflict(text="ابتدا علامت این خانه را بردار یا خانه‌ی دیگری انتخاب کن.")
+            mines = board["mines"]
+            if not revealed and cell in mines:
+                mines.remove(cell)
+                safe_cells = [value for value in range(64) if value != cell and value not in mines]
+                mines.append(secrets.choice(safe_cells))
+            if cell in mines:
+                board["status"] = "lost"
+                board["mine_hit"] = cell
+            else:
+                before = len(revealed)
+                queue = [cell]
+                visited = set()
+                while queue:
+                    current = queue.pop()
+                    if current in visited or current in mines or current in flags:
+                        continue
+                    visited.add(current)
+                    if current not in revealed:
+                        revealed.append(current)
+                    count = self._mine_neighbors(current, mines)
+                    if count == 0:
+                        queue.extend(self._mine_adjacent(current))
+                score_delta = (len(revealed) - before) * 5
+                board["score"] += score_delta
+                if score_delta:
+                    await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
+                                       (score_delta, room_id, uid))
+                if len(revealed) >= 54:
+                    board["status"] = "won"
+                    board["score"] += 50
+                    await conn.execute("UPDATE mini_room_players SET score=score+50 WHERE room_id=? AND user_id=?",
+                                       (room_id, uid))
+            if all(item.get("status") != "playing" for item in state["boards"].values()):
+                state["phase"] = "ended"
+                state["result"] = "پاک‌سازی مین‌روب تمام شد؛ نتیجه‌ها ثبت شدند."
+            return
         if mode == "spy":
             if state.get("phase") == "discussion" and kind == "question":
                 text = str(body.get("text", "")).strip()
@@ -519,6 +613,8 @@ class MiniAppService:
             raise web.HTTPConflict(text="این حرکت در مرحله‌ی فعلی مجاز نیست.")
 
         if mode in {"normal", "blitz", "stealth"} and kind == "guess":
+            if type(body.get("round")) is not int or body["round"] != state.get("round"):
+                raise web.HTTPConflict(text="این سؤال عوض شده؛ دور تازه را ببین و دوباره حدس بزن.")
             if time.time() > state.get("deadline", 0):
                 raise web.HTTPConflict(text="زمان پاسخ تمام شده است.")
             attempts = state.setdefault("attempts", {})
@@ -532,8 +628,7 @@ class MiniAppService:
                 points = 60 if mode == "blitz" else 40
                 await conn.execute("UPDATE mini_room_players SET score=score+? WHERE room_id=? AND user_id=?",
                                    (points, room_id, uid))
-                state.update(phase="ended", winner_id=uid,
-                             result=f"{user['first_name']} زودتر جواب داد! +{points}")
+                self._advance_word_round(mode, state, winner=user)
             return
 
         if mode == "wordle" and kind == "guess":
@@ -600,6 +695,16 @@ class MiniAppService:
             return
         raise web.HTTPConflict(text="این حرکت در این مود پشتیبانی نمی‌شود.")
 
+    @staticmethod
+    def _mine_adjacent(cell: int) -> list[int]:
+        row, col = divmod(cell, 8)
+        return [r * 8 + c for r in range(max(0, row - 1), min(8, row + 2))
+                for c in range(max(0, col - 1), min(8, col + 2)) if (r, c) != (row, col)]
+
+    @classmethod
+    def _mine_neighbors(cls, cell: int, mines: list[int]) -> int:
+        return sum(1 for neighbor in cls._mine_adjacent(cell) if neighbor in mines)
+
     async def _finish_spy(self, conn, room_id: str, state: dict, players: list[dict], *, spy_won: bool, result: str):
         state["phase"] = "ended"
         state["result"] = result
@@ -652,9 +757,20 @@ class MiniAppService:
                     await conn.execute("UPDATE mini_rooms SET state_json=?,updated_at=? WHERE room_id=?",
                                        (json.dumps(state, ensure_ascii=False), int(now), room_id))
                     await conn.commit()
+                elif room["mode"] in {"normal", "blitz", "stealth"} and now >= state.get("deadline", 0):
+                    self._advance_word_round(room["mode"], state, timed_out=True)
+                    next_status = "ended" if state.get("phase") == "ended" else "playing"
+                    await conn.execute("UPDATE mini_rooms SET status=?,state_json=?,updated_at=? WHERE room_id=?",
+                                       (next_status, json.dumps(state, ensure_ascii=False), int(now), room_id))
+                    await conn.commit()
+                    room_status = next_status
                 elif state.get("deadline") and now >= state["deadline"]:
                     state["phase"] = "ended"
                     state["result"] = "زمان این دور تمام شد."
+                    if room["mode"] == "minesweeper":
+                        for board in state.get("boards", {}).values():
+                            if board.get("status") == "playing":
+                                board["status"] = "timeout"
                     await conn.execute("UPDATE mini_rooms SET status='ended',state_json=?,updated_at=? WHERE room_id=?",
                                        (json.dumps(state, ensure_ascii=False), int(now), room_id))
                     await conn.commit()
@@ -670,7 +786,7 @@ class MiniAppService:
         private: dict = {}
         public = {key: value for key, value in state.items()
                   if key not in {"answer", "spy_id", "location", "category", "sequence",
-                                 "guesses", "submitted", "votes", "attempts"}}
+                                 "guesses", "submitted", "votes", "attempts", "boards"}}
         if mode == "spy" and room["status"] != "lobby":
             private["role"] = "spy" if state.get("spy_id") == user["id"] else "civilian"
             if state.get("spy_id") != user["id"]:
@@ -689,6 +805,10 @@ class MiniAppService:
         if mode == "wordle":
             private["guesses"] = state.get("guesses", {}).get(str(user["id"]), [])
             public["max_guesses"] = state.get("max_guesses", 6)
+        if mode in {"normal", "blitz", "stealth"}:
+            private["my_attempts"] = state.get("attempts", {}).get(str(user["id"]), 0)
+            if state.get("phase") == "ended":
+                public["answer_revealed"] = state.get("answer")
         if mode == "memory":
             private["submitted"] = state.get("submitted", {}).get(str(user["id"]))
             if state.get("phase") == "show":
@@ -697,6 +817,20 @@ class MiniAppService:
         if mode == "reaction":
             private["responded"] = user["id"] in state.get("responded", [])
             public["responded_count"] = len(state.get("responded", []))
+        if mode == "minesweeper":
+            board = state.get("boards", {}).get(str(user["id"]), {})
+            mines = board.get("mines", [])
+            revealed = board.get("revealed", [])
+            private_board = {
+                "size": state.get("size", 8), "mine_count": state.get("mine_count", 10),
+                "revealed": {str(cell): self._mine_neighbors(cell, mines) for cell in revealed},
+                "flags": board.get("flags", []), "status": board.get("status", "playing"),
+                "score": board.get("score", 0),
+            }
+            if board.get("status") != "playing":
+                private_board["mines"] = mines
+                private_board["mine_hit"] = board.get("mine_hit")
+            private["board"] = private_board
         public["my_vote"] = state.get("votes", {}).get(str(user["id"]))
         public["my_attempts"] = state.get("attempts", {}).get(str(user["id"]), 0)
         names = {player["id"]: player["name"] for player in players}
@@ -707,5 +841,5 @@ class MiniAppService:
                 "players": players, "max_players": int(state.get("max_players", 6)),
                 "state": public, "private": private,
                 "is_owner": room["owner_id"] == user["id"],
-                "min_players": 3 if mode == "spy" else 2,
+                "min_players": 3 if mode == "spy" else 1 if mode == "minesweeper" else 2,
                 "invite_url": f"https://t.me/{self.bot_username}?start=room_{room_id}"}
