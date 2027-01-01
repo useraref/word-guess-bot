@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS players (
     username   TEXT,
     first_name TEXT,
     score      INTEGER DEFAULT 0,
-    coins      INTEGER DEFAULT 20,
+    coins      INTEGER DEFAULT 0,
     games_played INTEGER DEFAULT 0,
     wins       INTEGER DEFAULT 0,
     correct_answers INTEGER DEFAULT 0,
@@ -80,12 +80,33 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS referral_rewards (
+CREATE TABLE IF NOT EXISTS channel_join_rewards (
+    user_id INTEGER PRIMARY KEY,
+    is_new_user INTEGER NOT NULL DEFAULT 1,
+    rewarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS game_join_referrals (
     referred_id INTEGER PRIMARY KEY,
     referrer_id INTEGER NOT NULL,
-    mode        TEXT NOT NULL,
-    chat_id     INTEGER NOT NULL,
+    chat_id INTEGER,
     rewarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS pending_referrals (
+    referred_id INTEGER PRIMARY KEY,
+    referrer_id INTEGER NOT NULL,
+    chat_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS private_starts (
+    user_id INTEGER PRIMARY KEY,
+    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS channel_verified_users (
+    user_id INTEGER PRIMARY KEY,
+    verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 """
@@ -119,7 +140,7 @@ async def init_db() -> None:
         ("best_streak", "ALTER TABLE players ADD COLUMN best_streak INTEGER DEFAULT 0"),
         ("correct_answers", "ALTER TABLE players ADD COLUMN correct_answers INTEGER DEFAULT 0"),
         ("wins", "ALTER TABLE players ADD COLUMN wins INTEGER DEFAULT 0"),
-        ("coins", "ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 20"),
+        ("coins", "ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 0"),
     ]
     for col, sql in migrations:
         if col not in existing_cols:
@@ -130,6 +151,23 @@ async def init_db() -> None:
         await db.execute("ALTER TABLE word_reports ADD COLUMN report_kind TEXT NOT NULL DEFAULT 'wordle'")
     if "details" not in report_cols:
         await db.execute("ALTER TABLE word_reports ADD COLUMN details TEXT NOT NULL DEFAULT ''")
+    reward_cols = {row[1] for row in await (await db.execute("PRAGMA table_info(channel_join_rewards)")).fetchall()}
+    if "is_new_user" not in reward_cols:
+        await db.execute("ALTER TABLE channel_join_rewards ADD COLUMN is_new_user INTEGER NOT NULL DEFAULT 0")
+    # Baseline accounts keep their balances and do not receive the new-user grant.
+    baseline = await db.execute_fetchall(
+        "SELECT value FROM bot_settings WHERE key='channel_join_reward_baseline_done'"
+    )
+    if not baseline:
+        await db.execute(
+            "INSERT OR IGNORE INTO channel_join_rewards(user_id, is_new_user) SELECT user_id, 0 FROM players"
+        )
+        await db.execute(
+            "INSERT INTO bot_settings(key, value) VALUES ('channel_join_reward_baseline_done', 'yes')"
+        )
+    pending_cols = {row[1] for row in await (await db.execute("PRAGMA table_info(pending_referrals)")).fetchall()}
+    if "chat_id" not in pending_cols:
+        await db.execute("ALTER TABLE pending_referrals ADD COLUMN chat_id INTEGER")
     await db.commit()
 
 
@@ -150,7 +188,7 @@ async def get_or_create_player(user_id: int, username: str = "", first_name: str
     if row:
         return _row_to_dict(row[0])
     await db.execute(
-        "INSERT INTO players (user_id, username, first_name) VALUES (?, ?, ?)",
+        "INSERT INTO players (user_id, username, first_name, coins) VALUES (?, ?, ?, 0)",
         (user_id, username, first_name),
     )
     await db.commit()
@@ -183,17 +221,6 @@ async def add_score(user_id: int, points: int) -> int:
     return row[0][0] if row else 0
 
 
-async def add_coins(user_id: int, amount: int) -> int:
-    if amount <= 0:
-        stats = await get_player_stats(user_id)
-        return int((stats or {}).get("coins", 0))
-    db = await _get_db()
-    await db.execute("UPDATE players SET coins = coins + ? WHERE user_id = ?", (amount, user_id))
-    await db.commit()
-    row = await db.execute_fetchall("SELECT coins FROM players WHERE user_id = ?", (user_id,))
-    return int(row[0][0]) if row else 0
-
-
 async def spend_coins(user_id: int, amount: int) -> tuple[bool, int]:
     db = await _get_db()
     cursor = await db.execute(
@@ -203,12 +230,6 @@ async def spend_coins(user_id: int, amount: int) -> tuple[bool, int]:
     await db.commit()
     row = await db.execute_fetchall("SELECT coins FROM players WHERE user_id = ?", (user_id,))
     return cursor.rowcount == 1, int(row[0][0]) if row else 0
-
-
-async def set_coins(user_id: int, amount: int) -> None:
-    db = await _get_db()
-    await db.execute("UPDATE players SET coins = ? WHERE user_id = ?", (max(0, amount), user_id))
-    await db.commit()
 
 
 async def get_user_ids() -> list[int]:
@@ -247,38 +268,112 @@ async def create_word_report(reporter_id: int, chat_id: int, word: str, game_tok
     return int(row[0][0]), False
 
 
-async def claim_referral_reward(referrer_id: int, referred_id: int, mode: str, chat_id: int,
-                                referrer_name: str = "بازیکن", referred_name: str = "بازیکن") -> bool:
-    if referrer_id == referred_id or mode not in {"wordle", "memory", "reaction"}:
+async def remember_pending_referral(referred_id: int, referrer_id: int, chat_id: int | None = None) -> bool:
+    if referred_id == referrer_id:
         return False
+    db = await _get_db()
+    cursor = await db.execute(
+        "INSERT INTO pending_referrals(referred_id, referrer_id, chat_id) VALUES (?, ?, ?) "
+        "ON CONFLICT(referred_id) DO UPDATE SET referrer_id=excluded.referrer_id, chat_id=excluded.chat_id "
+        "WHERE NOT EXISTS (SELECT 1 FROM game_join_referrals WHERE referred_id=excluded.referred_id)",
+        (referred_id, referrer_id, chat_id),
+    )
+    await db.commit()
+    return cursor.rowcount == 1
+
+
+async def mark_private_started(user_id: int) -> None:
+    db = await _get_db()
+    await db.execute("INSERT OR IGNORE INTO private_starts(user_id) VALUES (?)", (user_id,))
+    await db.commit()
+
+
+async def has_private_started(user_id: int) -> bool:
+    db = await _get_db()
+    rows = await db.execute_fetchall("SELECT 1 FROM private_starts WHERE user_id=?", (user_id,))
+    return bool(rows)
+
+
+async def has_channel_verified(user_id: int) -> bool:
+    db = await _get_db()
+    rows = await db.execute_fetchall("SELECT 1 FROM channel_verified_users WHERE user_id=?", (user_id,))
+    return bool(rows)
+
+
+async def mark_channel_verified(user_id: int) -> None:
+    db = await _get_db()
+    await db.execute("INSERT OR IGNORE INTO channel_verified_users(user_id) VALUES (?)", (user_id,))
+    await db.commit()
+
+
+async def reward_channel_join(user_id: int, username: str = "", first_name: str = "") -> bool:
+    """Give a new verified channel member 50 coins once."""
     async with aiosqlite.connect(DB_PATH) as connection:
         await connection.execute("BEGIN IMMEDIATE")
         try:
             await connection.execute(
-                "INSERT OR IGNORE INTO players(user_id, username, first_name) VALUES (?, '', ?)",
-                (referrer_id, referrer_name),
+                "INSERT OR IGNORE INTO players(user_id, username, first_name, coins) VALUES (?, ?, ?, 0)",
+                (user_id, username, first_name),
             )
             await connection.execute(
-                "INSERT OR IGNORE INTO players(user_id, username, first_name) VALUES (?, '', ?)",
-                (referred_id, referred_name),
+                "UPDATE players SET username=?, first_name=? WHERE user_id=?",
+                (username, first_name, user_id),
             )
             cursor = await connection.execute(
-                "SELECT games_played FROM players WHERE user_id = ?", (referred_id,),
-            )
-            row = await cursor.fetchone()
-            if not row or row[0] > 0:
-                await connection.rollback()
-                return False
-            cursor = await connection.execute(
-                "INSERT OR IGNORE INTO referral_rewards(referred_id, referrer_id, mode, chat_id) "
-                "VALUES (?, ?, ?, ?)", (referred_id, referrer_id, mode, chat_id),
+                "INSERT OR IGNORE INTO channel_join_rewards(user_id, is_new_user) VALUES (?, 1)",
+                (user_id,),
             )
             if not cursor.rowcount:
-                await connection.rollback()
+                await connection.commit()
                 return False
-            await connection.execute("UPDATE players SET coins = coins + 10 WHERE user_id = ?", (referrer_id,))
+            await connection.execute("UPDATE players SET coins=coins+50 WHERE user_id=?", (user_id,))
             await connection.commit()
             return True
+        except BaseException:
+            await connection.rollback()
+            raise
+
+
+async def claim_game_join_referral(referred_id: int) -> tuple[int, int | None] | None:
+    """Pay a game creator 10 coins once for a new member who verified the channel."""
+    async with aiosqlite.connect(DB_PATH) as connection:
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await connection.execute(
+                "SELECT referrer_id, chat_id FROM pending_referrals WHERE referred_id=?",
+                (referred_id,),
+            )
+            pending = await cursor.fetchone()
+            if not pending or int(pending[0]) == referred_id:
+                await connection.rollback()
+                return None
+            referrer_id = int(pending[0])
+            cursor = await connection.execute(
+                "SELECT is_new_user FROM channel_join_rewards WHERE user_id=?", (referred_id,),
+            )
+            eligibility = await cursor.fetchone()
+            if not eligibility or not eligibility[0]:
+                await connection.execute("DELETE FROM pending_referrals WHERE referred_id=?", (referred_id,))
+                await connection.commit()
+                return None
+            cursor = await connection.execute(
+                "SELECT 1 FROM players WHERE user_id=?", (referrer_id,),
+            )
+            if not await cursor.fetchone():
+                await connection.execute("DELETE FROM pending_referrals WHERE referred_id=?", (referred_id,))
+                await connection.commit()
+                return None
+            cursor = await connection.execute(
+                "INSERT OR IGNORE INTO game_join_referrals(referred_id, referrer_id, chat_id) VALUES (?, ?, ?)",
+                (referred_id, referrer_id, pending[1]),
+            )
+            if not cursor.rowcount:
+                await connection.commit()
+                return None
+            await connection.execute("UPDATE players SET coins=coins+10 WHERE user_id=?", (referrer_id,))
+            await connection.execute("DELETE FROM pending_referrals WHERE referred_id=?", (referred_id,))
+            await connection.commit()
+            return referrer_id, int(pending[1]) if pending[1] is not None else None
         except BaseException:
             await connection.rollback()
             raise

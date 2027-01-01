@@ -49,7 +49,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(await record_match("wordle:1", -1, {1: "A", 2: "B"}, {1: 20}))
                     stats = await database.get_player_stats(1)
                     self.assertEqual((stats["score"], stats["games_played"]), (20, 1))
-                    self.assertEqual(stats["coins"], 5 + 20)
+                    self.assertEqual(stats["coins"], 0)
                     copy = str(Path(directory) / "copy.db")
                     snapshot(path, copy)
                     with closing(sqlite3.connect(copy)) as connection:
@@ -57,15 +57,22 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await database.close()
 
-    async def test_new_player_referral_is_paid_once_only_for_supported_modes(self):
+    async def test_channel_membership_pays_new_user_and_inviter_once(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(database, "DB_PATH", str(Path(directory) / "referrals.db")):
                 await database.init_db()
                 try:
-                    self.assertTrue(await database.claim_referral_reward(1, 2, "wordle", -1, "Ali", "New"))
-                    self.assertEqual((await database.get_player_stats(1))["coins"], 30)
-                    self.assertFalse(await database.claim_referral_reward(3, 2, "reaction", -2, "B", "New"))
-                    self.assertFalse(await database.claim_referral_reward(4, 5, "normal", -3, "C", "Other"))
+                    await database.get_or_create_player(1, "ali", "Ali")
+                    self.assertTrue(await database.remember_pending_referral(2, 1))
+                    self.assertTrue(await database.reward_channel_join(2, "new", "New"))
+                    self.assertEqual((await database.get_player_stats(2))["coins"], 50)
+                    self.assertEqual((await database.get_player_stats(1))["coins"], 0)
+                    self.assertEqual(await database.claim_game_join_referral(2), (1, None))
+                    self.assertEqual((await database.get_player_stats(1))["coins"], 10)
+                    self.assertFalse(await database.reward_channel_join(2, "new", "New"))
+                    self.assertIsNone(await database.claim_game_join_referral(2))
+                    self.assertEqual((await database.get_player_stats(2))["coins"], 50)
+                    self.assertEqual((await database.get_player_stats(1))["coins"], 10)
                 finally:
                     await database.close()
 

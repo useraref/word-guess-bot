@@ -135,35 +135,93 @@ async def _channel_member(ctx, user_id: int) -> bool | None:
     return allowed
 
 
+async def _grant_channel_join_rewards(user, ctx) -> bool:
+    if not config.REQUIRED_CHANNEL or _is_admin(user.id):
+        return False
+    rewarded = await db.reward_channel_join(
+        user.id, user.username or "", user.first_name or ""
+    )
+    if rewarded:
+        try:
+            await ctx.bot.send_message(
+                user.id, "🎉 عضویتت تأیید شد؛ ۵۰ سکه‌ی خوش‌آمدگویی به کیف پولت اضافه شد."
+            )
+        except TelegramError as exc:
+            logger.info("Could not send channel reward DM to %s: %s", user.id, exc)
+    return rewarded
+
+
+def _private_start_url(ctx) -> str:
+    return f"https://t.me/{ctx.bot.username}?start=gate"
+
+
+def _group_gate_markup(ctx) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("💬 رفتن به پیوی ربات", url=_private_start_url(ctx), style="primary")
+    ]])
+
+
 async def _ensure_channel_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     if not config.REQUIRED_CHANNEL:
         return True
     user, chat = update.effective_user, update.effective_chat
     if not user:
         return False
-    allowed = await _channel_member(ctx, user.id)
-    if allowed is True:
-        return True
+    is_private = bool(chat and chat.type == "private")
+    private_started = False
+    channel_verified = False
+    if not is_private:
+        private_started = await db.has_private_started(user.id)
+        channel_verified = await db.has_channel_verified(user.id)
+        if private_started and channel_verified:
+            allowed = await _channel_member(ctx, user.id)
+            if allowed is True:
+                return True
+        else:
+            allowed = False
+    else:
+        if not await db.has_private_started(user.id):
+            allowed = False
+        else:
+            allowed = await _channel_member(ctx, user.id)
+            if allowed is True:
+                await db.mark_channel_verified(user.id)
+                await _grant_channel_join_rewards(user, ctx)
+                return True
     key = (chat.id if chat else 0, user.id)
     now = time.monotonic()
     query = update.callback_query
     if query:
-        await query.answer(
-            "برای بازی در کانال عضو شو و بعد عضویتت را بررسی کن." if allowed is False
-            else "بررسی عضویت فعلاً در دسترس نیست؛ کمی بعد دوباره تلاش کن.",
-            show_alert=True,
-        )
+        await query.answer("برای ادامه، پیوی ربات را باز کن و /start بزن.", show_alert=True)
     if now - _GATE_NOTICE_AT.get(key, 0) < _GATE_NOTICE_SECONDS:
         return False
     _GATE_NOTICE_AT[key] = now
-    text = ("برای بازی فقط یک بار در کانال عضو شو و «بررسی عضویت» را بزن؛ بعدش می‌توانی برگردی و بازی کنی."
+    if is_private:
+        text = (
+            "برای فعال‌شدن بررسی عضویت، اول /start را بزن."
+            if not await db.has_private_started(user.id) else
+            "برای بازی در کانال عضو شو و «بررسی عضویت» را همین‌جا بزن؛ بعد برگرد گروه و دوباره شرکت کن."
             if allowed is False else
-            "بررسی عضویت از تلگرام پاسخ نگرفت. مدیر باید ربات را در کانال ادمین کند و مقدار REQUIRED_CHANNEL را در .env بررسی کند؛ بعد دوباره «بررسی عضویت» را بزن.")
+            "بررسی عضویت از تلگرام پاسخ نگرفت. مدیر باید ربات را در کانال ادمین کند و مقدار REQUIRED_CHANNEL را در .env بررسی کند."
+        )
+        keyboard = _channel_gate_keyboard()
+    else:
+        mention = f'<a href="tg://user?id={user.id}">{_safe_name(user)}</a>'
+        if not private_started:
+            instruction = "اول ربات را در پیوی باز کن و /start بزن؛ عضویت کانال را همان‌جا بررسی کن."
+        elif not channel_verified:
+            instruction = "حالا پیوی ربات را باز کن و عضویت کانال را همان‌جا بررسی کن."
+        elif allowed is False:
+            instruction = "عضویت فعلی‌ات در کانال تأیید نشد؛ در پیوی دوباره عضویت را بررسی کن."
+        else:
+            instruction = "بررسی عضویت از تلگرام پاسخ نگرفت؛ مدیر باید دسترسی ربات و تنظیم کانال را بررسی کند."
+        text = f"{mention} برای شرکت، {instruction} بعد برگرد و دوباره دکمه‌ی شرکت را بزن."
+        keyboard = _group_gate_markup(ctx)
     try:
         if query and query.message:
-            await query.message.reply_text(text, reply_markup=_channel_gate_keyboard())
+            await query.message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
         elif update.effective_message:
-            await update.effective_message.reply_text(text, reply_markup=_channel_gate_keyboard())
+            await update.effective_message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
     except TelegramError as exc:
         logger.info("Could not show channel gate to user %s: %s", user.id, exc)
     return False
@@ -174,10 +232,17 @@ async def channel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
     user = query.from_user
     allowed = await _channel_member(ctx, user.id)
     if allowed is True:
+        await db.mark_private_started(user.id)
+        await db.mark_channel_verified(user.id)
+        rewarded = await _grant_channel_join_rewards(user, ctx)
         await query.answer("عضویت تأیید شد ✅")
         if query.message:
             try:
-                await query.edit_message_text("✅ عضویت تأیید شد. حالا به بازی برگرد و دوباره شروع/شرکت را بزن.")
+                confirmation = "✅ عضویت تأیید شد."
+                if rewarded:
+                    confirmation += " ۵۰ سکه‌ی خوش‌آمدگویی اضافه شد."
+                confirmation += " حالا به بازی برگرد و دوباره شروع/شرکت را بزن."
+                await query.edit_message_text(confirmation)
             except TelegramError:
                 pass
     elif allowed is False:
@@ -345,9 +410,11 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _is_group(update) and ctx.args == ["wordle"]:
         await cmd_wordle(update, ctx)
         return
+    user = update.effective_user
+    if user and update.effective_chat and update.effective_chat.type == "private":
+        await db.mark_private_started(user.id)
     if not await _ensure_channel_member(update, ctx):
         return
-    user = update.effective_user
     await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
     if await send_rich_card(ctx.bot, update.effective_chat.id,
                             welcome_html(_display_name(user)), _private_main_menu()) is not None:
@@ -488,7 +555,7 @@ async def cmd_coins(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     stats = await db.get_player_stats(user.id) or {}
     await update.message.reply_text(
         f"🪙 موجودی کیف پول شما: <b>{stats.get('coins', 0)}</b> سکه\n"
-        f"💡 هر راهنمای وردل {HINT_COST} سکه هزینه دارد. با بازی کردن سکه می‌گیرید.",
+        f"💡 هر راهنمای وردل {HINT_COST} سکه است. سکه‌ی خوش‌آمدگویی پس از تأیید عضویت و پاداش سازنده پس از ورود بازیکن تازه به بازی گروهی داده می‌شود.",
         parse_mode=PARSE,
     )
 
@@ -745,7 +812,7 @@ async def handle_callback_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         await db.get_or_create_player(user.id, user.username or "", user.first_name or "")
         stats = await db.get_player_stats(user.id) or {}
         text = (f"🪙 <b>کیف پول</b>\n\nموجودی شما: <b>{stats.get('coins', 0)}</b> سکه\n"
-                f"💡 هر راهنمای وردل {HINT_COST} سکه هزینه دارد. با بازی کردن سکه می‌گیرید.")
+                f"💡 هر راهنمای وردل {HINT_COST} سکه است. پاداش سازنده پس از ورود بازیکن تازه به بازی گروهی داده می‌شود.")
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="pm_back")]])
         try:
             await _edit_status(query, text, keyboard)
@@ -811,7 +878,6 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     if is_correct:
         try:
             await db.add_score(user.id, points)
-            await db.add_coins(user.id, max(1, min(10, points // 10)))
             await db.increment_stat(user.id, "correct_answers")
             player = session.players.get(user.id)
             if player:
@@ -885,12 +951,35 @@ async def cmd_wordle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await _show_wordle_modes(ctx.bot, chat.id, user.id)
 
 
+async def _remember_group_game_invitation(update: Update, mode: str) -> None:
+    chat, user, query = update.effective_chat, update.effective_user, update.callback_query
+    if not chat or not user or not query or chat.type not in ("group", "supergroup"):
+        return
+    parts = (query.data or "").split(":")
+    if not parts or parts[-1] != "join":
+        return
+    if mode == "wordle":
+        game = wordle.games.get(chat.id)
+        if not game and len(parts) >= 2:
+            game = wordle.pending.get(parts[1])
+        eligible = bool(game and game.group)
+    else:
+        game = arcade.games.get(chat.id)
+        if not game and len(parts) >= 2:
+            game = arcade.pending.get(parts[1])
+        eligible = bool(game and game.group and game.mode in {"memory", "reaction"})
+    if eligible and game.owner != user.id and user.id not in game.players:
+        await db.remember_pending_referral(user.id, game.owner, chat.id)
+
+
 async def wordle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data or ""
     user = query.from_user
     menu_action = data in ("wdl:open", "wdl:solo") or data.startswith(("wdl:menu:", "wdl:mode:"))
     action = data.rsplit(":", 1)[-1]
+    if action == "join":
+        await _remember_group_game_invitation(update, "wordle")
     non_game_actions = {"finish", "mine", "scores", "prev", "nextpage", "backscore"}
     if (menu_action or action not in non_game_actions) and not await _ensure_channel_member(update, ctx):
         return
@@ -949,6 +1038,8 @@ async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("این گزینه در دسترس نیست.")
         return
     data = query.data or ""
+    if data.rsplit(":", 1)[-1] == "join":
+        await _remember_group_game_invitation(update, "arcade")
     if data.rsplit(":", 1)[-1] != "stop" and not await _ensure_channel_member(update, ctx):
         return
     session = engine.sessions.get(chat.id)
@@ -963,6 +1054,9 @@ async def arcade_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("🛠 ربات موقتاً در حالت نگهداری است.", show_alert=True)
         return
     if len(parts) >= 2 and parts[1] in ("open", "choose", "level"):
+        if parts[1] == "open":
+            await db.get_or_create_player(user.id, getattr(user, "username", "") or "",
+                                          getattr(user, "first_name", "") or "")
         if not can_start or arcade.is_active(chat.id):
             await query.answer("بازی دیگری فعال است.", show_alert=True)
             return
@@ -1024,7 +1118,6 @@ def _admin_keyboard(maintenance: bool = False) -> InlineKeyboardMarkup:
          InlineKeyboardButton("✉️ پیام به یک کاربر", callback_data="adm:dm")],
         [InlineKeyboardButton("🚩 گزارش کلمه‌ها", callback_data="adm:reports:0"),
          InlineKeyboardButton("👤 جستجوی کاربر", callback_data="adm:users")],
-        [InlineKeyboardButton("🪙 تنظیم سکه", callback_data="adm:coins")],
         [InlineKeyboardButton("🛑 توقف همه بازی‌ها", callback_data="adm:stopall_confirm")],
         [InlineKeyboardButton(
             "▶️ فعال‌کردن شروع بازی‌ها" if maintenance else "⏸ توقف شروع بازی‌های تازه",
@@ -1125,7 +1218,6 @@ async def _show_admin_user(message, user_id: int) -> None:
     )
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("✉️ پیام به کاربر", callback_data=f"adm:dm:{user_id}")],
-        [InlineKeyboardButton("🪙 تنظیم سکه", callback_data=f"adm:coins:{user_id}")],
     ])
     await message.reply_text(text, parse_mode=PARSE, reply_markup=keyboard)
 
@@ -1258,14 +1350,6 @@ async def admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await _show_admin_reports(query, int(ctx.user_data.get("admin_report_offset", 0)), ctx)
     elif action == "user" and len(parts) == 3 and parts[2].isdigit():
         await _show_admin_user(query.message, int(parts[2]))
-    elif action == "coins":
-        ctx.user_data["admin_target_id"] = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else None
-        ctx.user_data["admin_state"] = "coins"
-        if ctx.user_data["admin_target_id"]:
-            prompt = f"مقدار تغییر سکه برای کاربر {ctx.user_data['admin_target_id']} را بفرست؛ مثلاً <code>25</code> یا <code>-10</code>."
-        else:
-            prompt = "شناسه کاربر و تغییر سکه را بفرست؛ مثلاً <code>123456789 25</code> یا <code>123456789 -10</code>."
-        await query.message.reply_text(prompt, parse_mode=PARSE)
     else:
         await query.message.reply_text("دستور پنل شناخته نشد.")
 
@@ -1335,33 +1419,6 @@ async def handle_admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
             "✉️ ارسال پیام", callback_data="adm:dm_confirm"),
             InlineKeyboardButton("لغو", callback_data="adm:dm_cancel")]])
         await message.reply_text(f"پیش‌نمایش پیام برای کاربر {target}:\n\n{text}", reply_markup=keyboard)
-        return True
-    if state == "coins":
-        parts = text.split()
-        target_id = ctx.user_data.get("admin_target_id")
-        expected_parts = 1 if target_id else 2
-        if len(parts) != expected_parts or not all(part.lstrip("+-").isdigit() for part in parts):
-            sample = "25" if target_id else "123456789 25"
-            await message.reply_text(f"فرمت درست نیست. نمونه: <code>{sample}</code>", parse_mode=PARSE)
-            return True
-        if target_id:
-            user_id, delta = int(target_id), int(parts[0])
-        else:
-            user_id, delta = map(int, parts)
-        if user_id <= 0 or delta == 0 or abs(delta) > 100000:
-            await message.reply_text("شناسه یا مقدار تغییر نامعتبر است.")
-            return True
-        await db.get_or_create_player(user_id, "", "بازیکن")
-        if delta > 0:
-            balance = await db.add_coins(user_id, delta)
-        else:
-            paid, balance = await db.spend_coins(user_id, -delta)
-            if not paid:
-                await message.reply_text("موجودی کاربر برای این کاهش کافی نیست.")
-                return True
-        ctx.user_data.pop("admin_state", None)
-        ctx.user_data.pop("admin_target_id", None)
-        await message.reply_text(f"✅ موجودی کاربر {user_id}: {balance} سکه")
         return True
     return False
 

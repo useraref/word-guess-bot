@@ -22,13 +22,12 @@ async def record_match(match_id: str, chat_id: int, players: dict[int, str],
             for uid, name in players.items():
                 points = scores.get(uid, 0)
                 won = int(best > 0 and points == best)
-                coin_reward = 5 + min(15, max(0, points) // 40)
                 await connection.execute(
-                    "INSERT OR IGNORE INTO players(user_id, username, first_name) VALUES (?, '', ?)",
+                    "INSERT OR IGNORE INTO players(user_id, username, first_name, coins) VALUES (?, '', ?, 0)",
                     (uid, name))
                 await connection.execute(
-                    "UPDATE players SET score=score+?, games_played=games_played+1, wins=wins+?, "
-                    "coins=coins+? WHERE user_id=?", (points, won, coin_reward, uid))
+                    "UPDATE players SET score=score+?, games_played=games_played+1, wins=wins+? "
+                    "WHERE user_id=?", (points, won, uid))
                 if chat_id < 0:
                     await connection.execute(
                         "INSERT INTO group_scores(chat_id,user_id,score,games_played,wins,correct_answers) "

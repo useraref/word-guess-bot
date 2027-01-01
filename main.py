@@ -151,6 +151,41 @@ async def post_init(app: Application) -> None:
 
     wordle.on_complete = record_wordle
 
+    async def reward_group_join(game, joined_id: int) -> None:
+        if not getattr(game, "group", False):
+            return
+        result = await db.claim_game_join_referral(joined_id)
+        if not result:
+            return
+        referrer_id, reward_chat_id = result
+        joined_name = game.players.get(joined_id, "بازیکن")
+        try:
+            await app.bot.send_message(
+                referrer_id,
+                f"🎁 {joined_name} برای اولین بار به بازی گروهی تو پیوست؛ ۱۰ سکه گرفتی!",
+            )
+        except TelegramError as exc:
+            logger.info("Creator reward recorded but DM failed (%s): %s", referrer_id, exc)
+            if reward_chat_id is not None:
+                try:
+                    await app.bot.send_message(
+                        reward_chat_id,
+                        f"🎁 <a href=\"tg://user?id={referrer_id}\">سازنده‌ی بازی</a> بابت پیوستن بازیکن تازه ۱۰ سکه گرفت.",
+                        parse_mode="HTML",
+                    )
+                except TelegramError:
+                    logger.info("Could not show creator reward in group %s", reward_chat_id)
+
+    async def reward_wordle_join(game, joined_id: int) -> None:
+        await reward_group_join(game, joined_id)
+
+    async def reward_arcade_join(game, joined_id: int) -> None:
+        if game.mode in {"memory", "reaction"}:
+            await reward_group_join(game, joined_id)
+
+    wordle.on_join = reward_wordle_join
+    arcade.on_join = reward_arcade_join
+
     async def buy_wordle_hint(game, user_id: int) -> bool:
         player_name = game.players.get(user_id, "بازیکن")
         await db.get_or_create_player(user_id, "", player_name)
@@ -158,47 +193,6 @@ async def post_init(app: Application) -> None:
         return paid
 
     wordle.on_hint = buy_wordle_hint
-
-    async def reward_first_time_join(owner_id: int, joined_id: int, owner_name: str,
-                                     joined_name: str, mode: str, chat_id: int) -> None:
-        await db.get_or_create_player(owner_id, "", owner_name)
-        await db.get_or_create_player(joined_id, "", joined_name)
-        rewarded = await db.claim_referral_reward(
-            owner_id, joined_id, mode, chat_id, owner_name, joined_name,
-        )
-        if not rewarded:
-            return
-        try:
-            await app.bot.send_message(
-                owner_id,
-                f"🎁 {joined_name} که اولین بازی‌اش بود به بازی تو پیوست؛ ۱۰ سکه جایزه گرفتی!",
-            )
-        except TelegramError as exc:
-            logger.info("Referral reward recorded but owner DM failed (%s): %s", owner_id, exc)
-            try:
-                await app.bot.send_message(
-                    chat_id,
-                    f"🎁 {owner_name} برای پیوستن بازیکن تازه ۱۰ سکه جایزه گرفت. برای دریافت پیام خصوصی، یک‌بار ربات را /start کن.",
-                )
-            except TelegramError:
-                logger.info("Could not show referral fallback in chat %s", chat_id)
-
-    async def reward_wordle_join(game, joined_id: int) -> None:
-        if game.group:
-            await reward_first_time_join(
-                game.owner, joined_id, game.players.get(game.owner, "سازنده"),
-                game.players.get(joined_id, "بازیکن"), "wordle", game.chat_id,
-            )
-
-    async def reward_arcade_join(game, joined_id: int) -> None:
-        if game.group and game.mode in {"memory", "reaction"}:
-            await reward_first_time_join(
-                game.owner, joined_id, game.players.get(game.owner, "سازنده"),
-                game.players.get(joined_id, "بازیکن"), game.mode, game.chat_id,
-            )
-
-    wordle.on_join = reward_wordle_join
-    arcade.on_join = reward_arcade_join
 
     try:
         from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats

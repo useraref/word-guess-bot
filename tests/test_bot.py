@@ -86,9 +86,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     await db.get_or_create_player(1, "player", "Player")
                     await db.add_score(1, 12)
-                    self.assertEqual((await db.get_player_stats(1))["coins"], 20)
+                    self.assertEqual((await db.get_player_stats(1))["coins"], 0)
+                    self.assertTrue(await db.reward_channel_join(1, "player", "Player"))
+                    self.assertEqual((await db.get_player_stats(1))["coins"], 50)
                     self.assertTrue((await db.spend_coins(1, 15))[0])
-                    self.assertEqual((await db.get_player_stats(1))["coins"], 5)
+                    self.assertEqual((await db.get_player_stats(1))["coins"], 35)
                     self.assertFalse((await db.spend_coins(1, 40))[0])
                     report_id, created = await db.create_word_report(1, -5, "واژه", "token")
                     self.assertTrue(created)
